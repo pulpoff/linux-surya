@@ -16,6 +16,14 @@ Use the `main` branch; the kernel release is `7.2.15-surya` (`LOCALVERSION=-sury
 New in this version
 ===================
 
+* **Key clicks and slider ticks are felt.** A desktop's haptics ask for short, light effects:
+  feedbackd's click is 12 ms at half strength, a slider's ticks 10 to 20 ms at under a fifth, and on the
+  AW8624 none of them could be felt. The strength now spans half to full gain instead of nothing to
+  full, and every effect plays for at least 25 ms. Both are module parameters, writable at runtime.
+  See Vibration.
+
+The previous update (sleep on a computer's USB port, short vibrations felt) is commit 898813ef2480:
+
 * **The phone sleeps on a computer's USB port.** The charger reported an input-limit change about three
   times a second there, and each report woke the phone out of a sleep. It now reports only a real change.
   See Suspend.
@@ -23,7 +31,7 @@ New in this version
   5 ms tick for under 1 ms. The motor now runs as long as it was asked to, and at least 15 ms. See
   Vibration.
 
-The previous update (Linux 7.2.15, hardware video, 60 fps cameras, a cleaner boot picture) is commit
+The one before (Linux 7.2.15, hardware video, 60 fps cameras, a cleaner boot picture) is commit
 cb6904117b9d:
 
 * **Linux 7.2.15.** 7.2.11 to 7.2.15 come from kernel.org's stable patches; none of them touches the
@@ -154,14 +162,17 @@ Vibration: AW8624 haptics
   active, so every effect ran with GO set and the motor never moved. For the AW8624 the driver now
   stops after the interrupt and PWM setup, leaves the boost bits alone, polls `GLB_STATE` at its
   own address (0x47), and plays a sine at the motor's resonance (24 kHz / 117 = 205 Hz).
-* **Strength.** The rumble magnitude sets the AW8624's RAM playback gain (`DATDBG`, 0x3b), so
-  softer effects play softer, and feedbackd's `max-haptic-strength` setting controls how strongly
-  the phone vibrates.
+* **Strength.** The rumble magnitude sets the AW8624's RAM playback gain (`DATDBG`, 0x3b) from
+  `gain_floor` (0x40, half) to full (0x80), so softer effects play softer, and feedbackd's
+  `max-haptic-strength` setting controls how strongly the phone vibrates. Below about half gain the motor
+  barely moves in a short effect, so the weakest effect starts there.
 * **Short effects run their full length.** Starting an effect is some 8 ms of I2C before the GO bit, and
   ff-memless times the stop from the request, so a 5 ms effect drove the motor for under 1 ms and a 12 ms
   one for 4 ms (measured), too short to feel. The stop is now timed from when GO started the motor: it runs
-  for as long as the effect asked, and the AW8624 for at least 15 ms (three cycles at 205 Hz), what a key
-  tick needs. 15 ms may still be tuned by feel.
+  for as long as the effect asked, and the AW8624 for at least `min_on_ms` (25 ms, five cycles at 205 Hz),
+  what a key tick needs to be felt (15 ms was too short).
+* **Tuning by feel.** Both are module parameters, writable at runtime:
+  `/sys/module/aw8695_haptics/parameters/gain_floor` (0 to 0x80) and `.../min_on_ms`.
 * Pulses closer than about 150 ms apart blur together: the motor keeps ringing for that long after
   each pulse.
 

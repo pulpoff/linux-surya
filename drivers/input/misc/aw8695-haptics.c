@@ -341,7 +341,21 @@
 /* AW8624 RAM playback gain: 0x80 plays the waveform at full scale */
 #define AW8624_DATDBG				0x3b
 #define AW8624_GAIN_FULL			0x80
-#define AW8624_MIN_ON_MS			15	/* three cycles at 205 Hz */
+
+/*
+ * A tick's strength and length on the AW8624. Its LRA needs a few cycles at
+ * 205 Hz to be felt at all: a 12 ms click at half gain, feedbackd's own, could
+ * not be felt, nor could the 10-20 ms ticks of a slider at under a fifth of it
+ * (2026-11-17). So every effect plays for at least min_on_ms, and its strength
+ * spans gain_floor to full gain instead of 0 to full.
+ */
+static unsigned int min_on_ms = 25;
+module_param(min_on_ms, uint, 0644);
+MODULE_PARM_DESC(min_on_ms, "AW8624: shortest play in ms, so a tick is felt (default 25)");
+
+static unsigned int gain_floor = 0x40;
+module_param(gain_floor, uint, 0644);
+MODULE_PARM_DESC(gain_floor, "AW8624: playback gain at the weakest strength, of 0x80 (default 0x40)");
 
 #define AW8695_BST_AUTO				0x47
 #define AW8695_BST_AUTO_BST_AUTOSW_MASK		GENMASK(2, 2)
@@ -776,11 +790,15 @@ static int aw8695_haptics_start(struct aw8695_data *haptics)
 
 	/*
 	 * AW8624: the rumble magnitude is the strength (feedbackd scales it by
-	 * its max-haptic-strength setting), as RAM playback gain.
+	 * its max-haptic-strength setting), as RAM playback gain from
+	 * gain_floor to full.
 	 */
 	if (haptics->aw8624) {
+		u32 floor = min(gain_floor, (unsigned int)AW8624_GAIN_FULL);
+
 		err = regmap_write(haptics->regmap, AW8624_DATDBG,
-				   max(1U, DIV_ROUND_UP((u32)haptics->level * AW8624_GAIN_FULL, 0xffff)));
+				   max(1U, floor + DIV_ROUND_UP((u32)haptics->level *
+								 (AW8624_GAIN_FULL - floor), 0xffff)));
 		if (err)
 			return err;
 	}
@@ -831,13 +849,13 @@ static void aw8695_haptics_play_work(struct work_struct *work)
 		 * under 1 ms, a 12 ms one for 4 ms, too short for the LRA to be
 		 * felt (measured on the AW8624, 2026-11-12). So the motor runs
 		 * as long as it was asked to from when GO really started it,
-		 * and the AW8624 for at least AW8624_MIN_ON_MS: a few cycles at
-		 * its 205 Hz, what a tick needs without the overdrive of
-		 * Android's RAM effects.
+		 * and the AW8624 for at least min_on_ms: a few cycles at its
+		 * 205 Hz, what a tick needs without the overdrive of Android's
+		 * RAM effects.
 		 */
 		s64 asked = ktime_ms_delta(haptics->stop_asked_at, haptics->asked_at);
 		s64 ran = ktime_ms_delta(ktime_get(), haptics->on_at);
-		s64 want = max_t(s64, asked, haptics->aw8624 ? AW8624_MIN_ON_MS : 0);
+		s64 want = max_t(s64, asked, haptics->aw8624 ? (s64)min_on_ms : 0);
 
 		if (ran < want) {
 			mod_delayed_work(system_wq, &haptics->stop_work,
