@@ -313,6 +313,21 @@
 				sound-dai = <&voice_playback_stub>;
 			};
 		};
+
+		/*
+		 * Echo-cancelled capture (PCM 12, after every other link so the
+		 * numbers above stay: q6voiced's hw:0,4, Call Record's 8 and Play
+		 * Voice's 9): an ADM COPP with a processing topology and the
+		 * speaker port as echo reference, set by the "MultiMedia6 ADM
+		 * Topology" / "MultiMedia6 EC Reference" controls (q6routing).
+		 */
+		mm6-dai-link {
+			link-name = "MultiMedia6";
+
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA6>;
+			};
+		};
 	};
 
 	incall_record_stub: audio-codec-incall-record {
@@ -926,6 +941,16 @@
 		reg = <MSM_FRONTEND_DAI_MULTIMEDIA5>;
 		direction = <Q6ASM_DAI_RX>;
 	};
+
+	dai@5 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA6>;
+		direction = <Q6ASM_DAI_TX>;
+	};
+};
+
+/* the ADM COPP calibration files (adm-<topology>-<rate>-<channels>.bin, from the ACDB) */
+&q6adm {
+	firmware-name = "qcom/sm7150/surya/adm";
 };
 
 &q6cvp {
