@@ -351,6 +351,16 @@ Linux) is in the [U-Boot README](u-boot/README.md#which-panel-does-my-phone-have
 Building
 --------
 
+The configuration the VibeOS releases ship is `arch/arm64/configs/surya_defconfig`: a complete `.config` of the
+7.2.15 tree, byte for byte what `make surya_defconfig` writes (and what the shipped kernel carries in its
+IKCONFIG data, readable with `scripts/extract-ikconfig`). Build it as a Debian package:
+
+    make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out LOCALVERSION= surya_defconfig
+    make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out LOCALVERSION=-surya -j$(nproc) bindeb-pkg
+
+The fragment recipe below is a smaller starting point for another distribution: it does **not** reproduce the
+shipped configuration.
+
 Cross-compile for arm64 with the SM7150 config fragment and the drivers above:
 
     make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out defconfig sm7150.config
