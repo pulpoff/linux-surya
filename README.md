@@ -2,8 +2,8 @@ Linux 7.2.15 for the POCO X3 NFC (surya)
 ========================================
 
 Mainline Linux for the Xiaomi POCO X3 NFC (codename surya, Snapdragon 732G / SM7150).
-It runs the phone on **Mobian** (Debian sid with Mobian's staging repository) with GNOME Shell and
-[gnome-phone](https://github.com/pulpoff/gnome-phone) (no Phosh). It is not a postmarketOS kernel: it is built
+It runs the phone on **[VibeOS](https://github.com/pulpoff/vibeos)** (Debian sid with Mobian's staging repository and
+VibeOS's GNOME Shell; no Phosh). It is not a postmarketOS kernel: it is built
 as a Debian package (`make bindeb-pkg`) and installed with dpkg like any other Debian kernel.
 
 The tree is stable **v7.2.15**, plus the SM7150 work of
@@ -83,7 +83,7 @@ Modem calls: audio both ways
 * **The uplink needs a running mono capture.** The far end hears nothing until a 1-channel capture
   actually runs on the mic's AFE port (TX_CODEC_DMA_TX_3) alongside the call; a 2-channel one, or one only
   prepared, does not do it. The image runs one on MultiMedia3 for the length of every call
-  (`surya-call-uplink`, in the Neo tree).
+  (`surya-call-uplink.service` in VibeOS's POCO image).
 * `q6cvp` module options: `tx_channels`, `rx_channels`, `sample_rate`, and `mono_channel` (1 = FL, the
   default; downstream says FC). The TX topology is the `VoiceMMode1 TX Topology` control. Its kernel
   default, single-mic echo/noise suppression (0x10F71), sends the far end silence without Xiaomi's
