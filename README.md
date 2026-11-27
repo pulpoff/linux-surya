@@ -13,6 +13,12 @@ the stable incremental patches), plus the surya changes listed below.
 7.2.15 is the last 7.2 stable release: kernel.org has marked 7.2 end of life, and this tree stays on it.
 Use the `main` branch; the kernel release is `7.2.15-surya` (`LOCALVERSION=-surya`).
 
+Releases
+========
+
+* `vibeos-0.1.4.3`: the kernel shipped in VibeOS 0.1.4.3.
+* `vibeos-0.1.5`: the same kernel, as shipped in VibeOS 0.1.5.
+
 New in this version
 ===================
 
