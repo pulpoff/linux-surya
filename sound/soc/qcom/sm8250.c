@@ -58,6 +58,7 @@ static void sm8250_snd_exit(struct snd_soc_pcm_runtime *rtd)
 static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 				     struct snd_pcm_hw_params *params)
 {
+	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 	struct snd_interval *rate = hw_param_interval(params,
 					SNDRV_PCM_HW_PARAM_RATE);
 	struct snd_interval *channels = hw_param_interval(params,
@@ -65,8 +66,21 @@ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
 
 	rate->min = rate->max = 48000;
-	channels->min = channels->max = 2;
 	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
+
+	switch (cpu_dai->id) {
+	case INCALL_RECORD_RX:
+	case INCALL_RECORD_TX:
+		/* a call's recording: the stream's channels (2: stereo, 1: mixed) */
+		break;
+	case VOICE_PLAYBACK_TX:
+		/* sound played into a call: mono, as downstream plays in-call music */
+		channels->min = channels->max = 1;
+		break;
+	default:
+		channels->min = channels->max = 2;
+		break;
+	}
 
 	return 0;
 }
