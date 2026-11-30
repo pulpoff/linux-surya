@@ -216,6 +216,77 @@
 				sound-dai = <&vamacro 0>;
 			};
 		};
+
+		/*
+		 * A call's recording (PCM 8, capture only): the voice services
+		 * record both directions of a call, uplink left and downlink
+		 * right, into the INCALL_RECORD_RX pseudo port while this PCM
+		 * runs (or mixed into one channel, "Voice Record Mode").
+		 * New links go after the existing ones: PCM numbers follow the
+		 * link order, backends included, and hw:0,4 is VoiceMMode1's.
+		 */
+		call-record-dai-link {
+			link-name = "Call Record";
+
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA4>;
+			};
+		};
+
+		/* Sound played into a call's uplink (PCM 9, playback only, mono) */
+		play-voice-dai-link {
+			link-name = "Play Voice";
+
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA5>;
+			};
+		};
+
+		/*
+		 * The two pseudo ports' backends. Nothing is wired to them, the
+		 * DSP paces them: the codecs are stubs.
+		 */
+		incall-record-dai-link {
+			link-name = "In-call Record";
+
+			cpu {
+				sound-dai = <&q6afedai INCALL_RECORD_RX>;
+			};
+
+			platform {
+				sound-dai = <&q6routing>;
+			};
+
+			codec {
+				sound-dai = <&incall_record_stub>;
+			};
+		};
+
+		voice-playback-dai-link {
+			link-name = "Voice Playback";
+
+			cpu {
+				sound-dai = <&q6afedai VOICE_PLAYBACK_TX>;
+			};
+
+			platform {
+				sound-dai = <&q6routing>;
+			};
+
+			codec {
+				sound-dai = <&voice_playback_stub>;
+			};
+		};
+	};
+
+	incall_record_stub: audio-codec-incall-record {
+		compatible = "linux,spdif-dir";
+		#sound-dai-cells = <0>;
+	};
+
+	voice_playback_stub: audio-codec-voice-playback {
+		compatible = "linux,spdif-dit";
+		#sound-dai-cells = <0>;
 	};
 
 	/*
@@ -732,6 +803,16 @@
 
 	dai@2 {
 		reg = <MSM_FRONTEND_DAI_MULTIMEDIA3>;
+	};
+
+	dai@3 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA4>;
+		direction = <Q6ASM_DAI_TX>;
+	};
+
+	dai@4 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA5>;
+		direction = <Q6ASM_DAI_RX>;
 	};
 };
 
