@@ -47,6 +47,7 @@
 #define AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG	0x00010297
 #define AFE_PARAM_ID_CODEC_DMA_CONFIG	0x000102B8
 #define AFE_PARAM_ID_USB_AUDIO_CONFIG    0x000102A4
+#define AFE_PARAM_ID_PSEUDO_PORT_CONFIG	0x00010219
 #define AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST	0x000100f4
 #define AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST   0x000100f5
 #define AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST	0x000100f6
@@ -84,6 +85,18 @@
 
 /* USB AFE port */
 #define AFE_PORT_ID_USB_RX                       0x7000
+
+/*
+ * The voice services' pseudo ports: a call's recording comes out of 0x8003
+ * (or 0x8004) after VSS_IRECORD_CMD_START, and VSS_IPLAYBACK_CMD_START mixes
+ * what is played into 0x8005 into the call's uplink. They are timer driven,
+ * with no hardware behind them.
+ */
+#define AFE_PORT_ID_VOICE_RECORD_RX		0x8003
+#define AFE_PORT_ID_VOICE_RECORD_TX		0x8004
+#define AFE_PORT_ID_VOICE_PLAYBACK_TX		0x8005
+#define AFE_API_VERSION_PSEUDO_PORT_CONFIG	0x1
+#define AFE_PSEUDOPORT_TIMING_MODE_TIMER	0x1
 
 #define AFE_API_VERSION_SLIMBUS_CONFIG 0x1
 /* Clock set API version */
@@ -565,6 +578,15 @@ struct afe_param_id_usb_cfg {
 	u32	service_interval;
 } __packed;
 
+struct afe_param_id_pseudo_port_cfg {
+	u32	pseud_port_cfg_minor_version;
+	u16	bit_width;
+	u16	num_channels;
+	u16	data_format;
+	u16	timing_mode;
+	u32	sample_rate;
+} __packed;
+
 /**
  * struct afe_param_id_usb_audio_dev_params
  * @cfg_minor_version: Minor version used for tracking USB audio device
@@ -613,6 +635,7 @@ union afe_port_config {
 	struct afe_param_id_tdm_cfg	tdm_cfg;
 	struct afe_param_id_cdc_dma_cfg	dma_cfg;
 	struct afe_param_id_usb_cfg usb_cfg;
+	struct afe_param_id_pseudo_port_cfg pseudo_cfg;
 } __packed;
 
 
@@ -932,6 +955,12 @@ static struct afe_port_map port_maps[AFE_PORT_MAX] = {
 	[RX_CODEC_DMA_RX_7] = { AFE_PORT_ID_RX_CODEC_DMA_RX_7,
 				RX_CODEC_DMA_RX_7, 1, 1},
 	[USB_RX] = { AFE_PORT_ID_USB_RX, USB_RX, 1, 1},
+	[INCALL_RECORD_RX] = { AFE_PORT_ID_VOICE_RECORD_RX,
+				INCALL_RECORD_RX, 0, 1},
+	[INCALL_RECORD_TX] = { AFE_PORT_ID_VOICE_RECORD_TX,
+				INCALL_RECORD_TX, 0, 1},
+	[VOICE_PLAYBACK_TX] = { AFE_PORT_ID_VOICE_PLAYBACK_TX,
+				VOICE_PLAYBACK_TX, 1, 1},
 };
 
 static void q6afe_port_free(struct kref *ref)
@@ -1683,6 +1712,29 @@ void q6afe_cdc_dma_port_prepare(struct q6afe_port *port,
 		dma_cfg->active_channels_mask = (1 << cfg->num_channels) - 1;
 }
 EXPORT_SYMBOL_GPL(q6afe_cdc_dma_port_prepare);
+
+/**
+ * q6afe_pseudo_port_prepare() - Prepare a voice pseudo port.
+ *
+ * @port: Instance of afe port
+ * @cfg: its rate, width and channels
+ *
+ * Linear PCM, paced by the DSP's timer (there is no interface behind it), as
+ * downstream's msm_dai_q6_pseudo_port_hw_params() sets it up.
+ */
+void q6afe_pseudo_port_prepare(struct q6afe_port *port,
+			       struct q6afe_pseudo_cfg *cfg)
+{
+	struct afe_param_id_pseudo_port_cfg *pcfg = &port->port_cfg.pseudo_cfg;
+
+	pcfg->pseud_port_cfg_minor_version = AFE_API_VERSION_PSEUDO_PORT_CONFIG;
+	pcfg->bit_width = cfg->bit_width;
+	pcfg->num_channels = cfg->num_channels;
+	pcfg->data_format = 0;
+	pcfg->timing_mode = AFE_PSEUDOPORT_TIMING_MODE_TIMER;
+	pcfg->sample_rate = cfg->sample_rate;
+}
+EXPORT_SYMBOL_GPL(q6afe_pseudo_port_prepare);
 /**
  * q6afe_port_start() - Start a afe port
  *
@@ -1821,6 +1873,11 @@ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id)
 		break;
 	case AFE_PORT_ID_USB_RX:
 		cfg_type = AFE_PARAM_ID_USB_AUDIO_CONFIG;
+		break;
+	case AFE_PORT_ID_VOICE_RECORD_RX:
+	case AFE_PORT_ID_VOICE_RECORD_TX:
+	case AFE_PORT_ID_VOICE_PLAYBACK_TX:
+		cfg_type = AFE_PARAM_ID_PSEUDO_PORT_CONFIG;
 		break;
 	default:
 		dev_err(dev, "Invalid port id 0x%x\n", port_id);
