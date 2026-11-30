@@ -21,6 +21,10 @@
 struct q6voice_path_runtime {
 	struct q6voice_session *sessions[Q6VOICE_SERVICE_COUNT];
 	unsigned int started;
+
+	/* what the DSP was told: the AFE ports (0: none) and the record mode */
+	u16 rec_port, play_port;
+	bool rec_mixed;
 };
 
 struct q6voice_path {
@@ -39,6 +43,14 @@ struct q6voice {
 	bool cvd_v2_3;
 	bool cvd_detected;
 	struct q6voice_path paths[Q6VOICE_PATH_COUNT];
+
+	/*
+	 * In-call record and music, as the record and music ports' streams
+	 * want them (AFE port indices, 0: none). Every running call gets
+	 * them: when it starts, and when they change.
+	 */
+	int rec_port, play_port;
+	bool rec_mixed;
 };
 
 /*
@@ -139,27 +151,189 @@ err:
  * call start, so do the same rather than rely on the DSP's default. A failure
  * is logged, not fatal: the downlink works either way.
  */
+/* the passive stream session, made the first time it is needed */
+static struct q6voice_session *q6voice_path_cvs(struct q6voice_path *p)
+{
+	struct q6voice_session *cvs = p->runtime->sessions[Q6VOICE_SERVICE_CVS];
+
+	if (!cvs) {
+		cvs = q6cvs_session_create(p->type);
+		if (IS_ERR(cvs))
+			return cvs;
+		p->runtime->sessions[Q6VOICE_SERVICE_CVS] = cvs;
+	}
+
+	return cvs;
+}
+
 static void q6voice_unmute_tx(struct q6voice_path *p, struct q6voice_session *cvp)
 {
 	struct device *dev = p->v->dev;
-	struct q6voice_session *cvs = p->runtime->sessions[Q6VOICE_SERVICE_CVS];
+	struct q6voice_session *cvs;
 	int ret;
 
 	ret = q6voice_common_set_mute(cvp, true, false);
 	dev_info(dev, "vocproc tx unmute: %d\n", ret);
 
-	if (!cvs) {
-		cvs = q6cvs_session_create(p->type);
-		if (IS_ERR(cvs)) {
-			dev_warn(dev, "no cvs session for the uplink unmute: %ld\n", PTR_ERR(cvs));
-			return;
-		}
-		p->runtime->sessions[Q6VOICE_SERVICE_CVS] = cvs;
+	cvs = q6voice_path_cvs(p);
+	if (IS_ERR(cvs)) {
+		dev_warn(dev, "no cvs session for the uplink unmute: %ld\n", PTR_ERR(cvs));
+		return;
 	}
 
 	ret = q6voice_common_set_mute(cvs, true, false);
 	dev_info(dev, "stream tx unmute: %d\n", ret);
 }
+
+static void q6voice_path_record_stop(struct q6voice_path *p)
+{
+	struct q6voice_path_runtime *rt = p->runtime;
+	struct device *dev = p->v->dev;
+	int ret;
+
+	if (!rt->rec_port)
+		return;
+
+	ret = q6cvs_stop_record(rt->sessions[Q6VOICE_SERVICE_CVS]);
+	dev_info(dev, "in-call record off (path %d, port %#x): %d\n", p->type, rt->rec_port, ret);
+	rt->rec_port = 0;
+}
+
+static void q6voice_path_playback_stop(struct q6voice_path *p)
+{
+	struct q6voice_path_runtime *rt = p->runtime;
+	struct device *dev = p->v->dev;
+	int ret;
+
+	if (!rt->play_port)
+		return;
+
+	ret = q6cvs_stop_playback(rt->sessions[Q6VOICE_SERVICE_CVS]);
+	dev_info(dev, "in-call music off (path %d, port %#x): %d\n", p->type, rt->play_port, ret);
+	rt->play_port = 0;
+}
+
+/*
+ * Bring a running call's in-call record and music to what is wanted (a change
+ * of port or mode restarts the record). A failed start is logged and tried
+ * again at the next change or call. Called with the path's lock held.
+ */
+static void q6voice_path_sync(struct q6voice_path *p)
+{
+	struct q6voice_path_runtime *rt = p->runtime;
+	struct q6voice *v = p->v;
+	struct device *dev = v->dev;
+	struct q6voice_session *cvs;
+	int rec = READ_ONCE(v->rec_port), play = READ_ONCE(v->play_port);
+	bool mixed = READ_ONCE(v->rec_mixed);
+	u16 rec_id = rec ? q6afe_get_port_id(rec) : 0;
+	u16 play_id = play ? q6afe_get_port_id(play) : 0;
+	int ret;
+
+	if (rt->rec_port && (rt->rec_port != rec_id || rt->rec_mixed != mixed))
+		q6voice_path_record_stop(p);
+	if (rt->play_port && rt->play_port != play_id)
+		q6voice_path_playback_stop(p);
+
+	if ((!rec_id || rt->rec_port) && (!play_id || rt->play_port))
+		return;
+
+	cvs = q6voice_path_cvs(p);
+	if (IS_ERR(cvs)) {
+		dev_err(dev, "no cvs session for in-call record or music: %ld\n", PTR_ERR(cvs));
+		return;
+	}
+
+	if (rec_id && !rt->rec_port) {
+		ret = q6cvs_start_record(cvs, rec_id, mixed);
+		dev_info(dev, "in-call record on (path %d, port %#x, %s): %d\n",
+			 p->type, rec_id, mixed ? "mixed" : "uplink left, downlink right", ret);
+		if (!ret) {
+			rt->rec_port = rec_id;
+			rt->rec_mixed = mixed;
+		}
+	}
+
+	if (play_id && !rt->play_port) {
+		ret = q6cvs_start_playback(cvs, play_id);
+		dev_info(dev, "in-call music on (path %d, port %#x): %d\n", p->type, play_id, ret);
+		if (!ret)
+			rt->play_port = play_id;
+	}
+}
+
+/* every running call to what is wanted now */
+static void q6voice_sync(struct q6voice *v)
+{
+	enum q6voice_path_type path;
+
+	for (path = 0; path < Q6VOICE_PATH_COUNT; ++path) {
+		struct q6voice_path *p = &v->paths[path];
+
+		mutex_lock(&p->lock);
+		if (p->runtime && p->runtime->started == 3)
+			q6voice_path_sync(p);
+		mutex_unlock(&p->lock);
+	}
+}
+
+/* @want: the port wanted now; it becomes @port, or 0 when @port's stream ends */
+static bool q6voice_want(int *want, int port, bool on)
+{
+	if (on) {
+		if (READ_ONCE(*want) == port)
+			return false;
+		WRITE_ONCE(*want, port);
+		return true;
+	}
+
+	if (READ_ONCE(*want) != port)
+		return false;
+	WRITE_ONCE(*want, 0);
+	return true;
+}
+
+/**
+ * q6voice_set_record() - record every call into an AFE pseudo port, or stop
+ *
+ * @v: the voice instance
+ * @port: INCALL_RECORD_RX or INCALL_RECORD_TX (one at a time)
+ * @on: its stream started or stopped
+ */
+void q6voice_set_record(struct q6voice *v, int port, bool on)
+{
+	if (q6voice_want(&v->rec_port, port, on))
+		q6voice_sync(v);
+}
+EXPORT_SYMBOL_GPL(q6voice_set_record);
+
+/**
+ * q6voice_set_playback() - mix an AFE pseudo port into every call's uplink
+ *
+ * @v: the voice instance
+ * @port: VOICE_PLAYBACK_TX
+ * @on: its stream started or stopped
+ */
+void q6voice_set_playback(struct q6voice *v, int port, bool on)
+{
+	if (q6voice_want(&v->play_port, port, on))
+		q6voice_sync(v);
+}
+EXPORT_SYMBOL_GPL(q6voice_set_playback);
+
+/* both directions mixed into one channel instead of uplink left, downlink right */
+void q6voice_set_record_mixed(struct q6voice *v, bool mixed)
+{
+	WRITE_ONCE(v->rec_mixed, mixed);
+	q6voice_sync(v);
+}
+EXPORT_SYMBOL_GPL(q6voice_set_record_mixed);
+
+bool q6voice_get_record_mixed(struct q6voice *v)
+{
+	return READ_ONCE(v->rec_mixed);
+}
+EXPORT_SYMBOL_GPL(q6voice_get_record_mixed);
 
 static int q6voice_path_start(struct q6voice_path *p)
 {
@@ -223,6 +397,8 @@ static int q6voice_path_start(struct q6voice_path *p)
 	}
 
 	q6voice_unmute_tx(p, cvp);
+	/* a recording or music that started before the call */
+	q6voice_path_sync(p);
 	return ret;
 
 start_err:
@@ -280,6 +456,10 @@ static void q6voice_path_stop(struct q6voice_path *p)
 	int ret;
 
 	dev_dbg(dev, "stop path %d\n", p->type);
+
+	/* as downstream: in-call music and record end before the call */
+	q6voice_path_playback_stop(p);
+	q6voice_path_record_stop(p);
 
 	ret = q6mvm_start(mvm, false);
 	if (ret)

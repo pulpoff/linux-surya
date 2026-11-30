@@ -247,11 +247,91 @@ static int q6voice_put_topology_kctrl(struct snd_kcontrol *kcontrol,
 	return 1;
 }
 
+/*
+ * In-call record and music. A capture stream on INCALL_RECORD_RX or _TX (an
+ * AFE pseudo port, routed to a MultiMedia frontend) records the call: the
+ * ports' widgets power these supplies while the stream runs, and q6voice tells
+ * every running call (and every call that starts meanwhile) to record into
+ * that port. Likewise a playback stream on VOICE_PLAYBACK_TX is mixed into the
+ * call's uplink. By then the backend has started the port, and the record or
+ * music stops when the stream does; downstream starts them from its routing
+ * mixers instead, but sends them to a port that already runs too (a recording
+ * that started before the call).
+ */
+static int q6voice_incall_event(struct snd_soc_dapm_widget *w, int event,
+				int port, bool record)
+{
+	struct snd_soc_component *c = snd_soc_dapm_to_component(w->dapm);
+	struct q6voice *v = snd_soc_component_get_drvdata(c);
+	bool on = SND_SOC_DAPM_EVENT_ON(event);
+
+	if (record)
+		q6voice_set_record(v, port, on);
+	else
+		q6voice_set_playback(v, port, on);
+
+	return 0;
+}
+
+static int q6voice_record_rx_event(struct snd_soc_dapm_widget *w,
+				   struct snd_kcontrol *kcontrol, int event)
+{
+	return q6voice_incall_event(w, event, INCALL_RECORD_RX, true);
+}
+
+static int q6voice_record_tx_event(struct snd_soc_dapm_widget *w,
+				   struct snd_kcontrol *kcontrol, int event)
+{
+	return q6voice_incall_event(w, event, INCALL_RECORD_TX, true);
+}
+
+static int q6voice_music_event(struct snd_soc_dapm_widget *w,
+			       struct snd_kcontrol *kcontrol, int event)
+{
+	return q6voice_incall_event(w, event, VOICE_PLAYBACK_TX, false);
+}
+
+/*
+ * "Stereo": the uplink (this phone) left, the downlink (the other side) right,
+ * for a 2-channel stream. "Mixed": both in one channel, for a mono one.
+ */
+static const char * const q6voice_record_modes[] = { "Stereo", "Mixed" };
+
+static SOC_ENUM_SINGLE_EXT_DECL(q6voice_record_mode_enum, q6voice_record_modes);
+
+static int q6voice_get_record_mode(struct snd_kcontrol *kcontrol,
+				   struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct q6voice *v = snd_soc_component_get_drvdata(c);
+
+	ucontrol->value.enumerated.item[0] = q6voice_get_record_mixed(v);
+	return 0;
+}
+
+static int q6voice_put_record_mode(struct snd_kcontrol *kcontrol,
+				   struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct q6voice *v = snd_soc_component_get_drvdata(c);
+	unsigned int item = ucontrol->value.enumerated.item[0];
+
+	if (item >= ARRAY_SIZE(q6voice_record_modes))
+		return -EINVAL;
+	if (item == q6voice_get_record_mixed(v))
+		return 0;
+
+	q6voice_set_record_mixed(v, item);
+	return 1;
+}
+
 static const struct snd_kcontrol_new q6voice_kcontrols[] = {
 	SOC_SINGLE_EXT("VoiceMMode1 TX Topology", VOICEMMODE1, 1, S32_MAX, 0,
 		       q6voice_get_topology_kctrl, q6voice_put_topology_kctrl),
 	SOC_SINGLE_EXT("VoiceMMode1 RX Topology", VOICEMMODE1, 0, S32_MAX, 0,
 		       q6voice_get_topology_kctrl, q6voice_put_topology_kctrl),
+	SOC_ENUM_EXT("Voice Record Mode", q6voice_record_mode_enum,
+		     q6voice_get_record_mode, q6voice_put_record_mode),
 };
 
 static const struct snd_kcontrol_new cs_voice_tx_mixer_controls[] = {
@@ -485,6 +565,12 @@ static const struct snd_kcontrol_new rx_codec_dma_rx_7_mixer_controls[] = {
 };
 
 static const struct snd_soc_dapm_widget q6voice_dapm_widgets[] = {
+	SND_SOC_DAPM_SUPPLY("In-call Record RX", SND_SOC_NOPM, 0, 0, q6voice_record_rx_event,
+			    SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD),
+	SND_SOC_DAPM_SUPPLY("In-call Record TX", SND_SOC_NOPM, 0, 0, q6voice_record_tx_event,
+			    SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD),
+	SND_SOC_DAPM_SUPPLY("In-call Music", SND_SOC_NOPM, 0, 0, q6voice_music_event,
+			    SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD),
 	SND_SOC_DAPM_AIF_IN("CS-VOICE_DL1", "CS-VOICE Playback", 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_OUT("CS-VOICE_UL1", "CS-VOICE Capture", 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_MIXER("CS-Voice Capture Mixer", SND_SOC_NOPM, 0, 0,
@@ -558,6 +644,10 @@ static const struct snd_soc_dapm_widget q6voice_dapm_widgets[] = {
 };
 
 static const struct snd_soc_dapm_route q6voice_dapm_routes[] = {
+	{ "INCALL_RECORD_RX",		NULL,		"In-call Record RX" },
+	{ "INCALL_RECORD_TX",		NULL,		"In-call Record TX" },
+	{ "VOICE_PLAYBACK_TX",		NULL,		"In-call Music" },
+
 	{ "CS-Voice Capture Mixer",	"PRI_MI2S_TX",	"PRI_MI2S_TX" },
 	{ "CS-Voice Capture Mixer",	"SEC_MI2S_TX",	"SEC_MI2S_TX" },
 	{ "CS-Voice Capture Mixer",	"TERT_MI2S_TX",	"TERT_MI2S_TX" },
