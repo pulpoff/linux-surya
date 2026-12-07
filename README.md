@@ -18,9 +18,47 @@ Releases
 
 * `vibeos-0.1.4.3`: the kernel shipped in VibeOS 0.1.4.3.
 * `vibeos-0.1.5`: the same kernel, as shipped in VibeOS 0.1.5.
+* `vibeos-0.1.7`, `vibeos-0.1.8`: `7.2.15-23surya`, as shipped in VibeOS 0.1.7 and 0.1.8: the key clicks below
+  plus call recording and the QUP1 interconnect fix (commit dbe5ad50a4b1). Its source is on GitHub with this
+  update.
 
 New in this version
 ===================
+
+`7.2.15-24surya`: the fingerprint sensor, the depth camera and the rest of the device support from
+[RedLicorice/linux-surya](https://github.com/RedLicorice/linux-surya), echo-cancelled capture, and the call
+recording that VibeOS 0.1.7 and 0.1.8 already shipped. On the phone so far: all five cameras work, and call
+audio works both ways. The fingerprint's user space is still being brought up, and the rest is not yet tested
+on the phone (see Known issues).
+
+* **Fingerprint sensor (kernel side).** The side sensor is a Goodix GF316M behind Qualcomm's TrustZone (QSEE).
+  The `goodix-fp` SPI driver powers it and passes on its touch interrupt, and the new QSEECOM TEE driver loads Goodix's
+  trusted app (`goodixfp`, and `cmnlib` before it) into QSEE and carries its commands. See Fingerprint.
+* **Depth camera.** `media: i2c: ov02b1b`, the 2 MP OmniVision OV02B1B, on CSIPHY2 beside the macro camera.
+  All five cameras now probe and stream. See Cameras.
+* **Call recording.** In-call audio can be recorded ("Call Record", MultiMedia4, PCM 8) and played into a
+  call ("Play Voice", MultiMedia5, PCM 9), through q6voice's in-call record and music services and the
+  voice pseudo ports in q6afe and q6routing.
+* **Echo-cancelled capture for apps.** q6adm opens each front end's ADM COPP with its own topology, echo
+  reference and calibration. A capture-only echo-cancelled front end is on MultiMedia6, PCM 12, with the
+  ADM calibration under `qcom/sm7150/surya/adm`. This is for apps and VoIP; modem calls keep their own echo
+  handling.
+* **Audio comes back after an audio DSP restart.** Before the ADSP goes down, every LPASS device it clocks
+  (LPI pinctrl, the codec macros, SoundWire, the sound card) is released, and they all bind again once it is
+  back, without a reboot. The LPASS LPI pinctrl drivers are modules now (`PINCTRL_LPASS_LPI` depends on
+  `QCOM_RPROC_COMMON`).
+* **IR blaster.** The IR LED on spi11 (`ir-spi`, `/dev/lirc0`).
+* **microSD card detect** is active high: a card is seen when it goes in.
+* **`reboot bootloader` and `reboot recovery`:** the reboot mode is written to IMEM.
+* **Crash logs:** ramoops with ECC and 64 KiB records, so `/sys/fs/pstore` stays readable after a crash.
+* **fastrpc fixes** for the sensors on the ADSP: a use-after-free in dma_buf release, DSP-owned memory given
+  back before it is freed, the static PD's heap maps kept with the channel, and VMIDs above 31.
+* **Front camera digital gain** is a module parameter of `s5k3t2` (`dgain`, 4x by default as before).
+* **Shutdown no longer hangs:** the QUP1 serial engines vote on the aggre2_noc interconnect.
+* **`surya_defconfig`** builds all of the above: `TEE_QSEECOM`, `INPUT_GOODIX_FP_SPI` and `VIDEO_OV02B1B`
+  as modules.
+
+The previous update (key clicks and slider ticks felt) is commit f04bdc209e61:
 
 * **Key clicks and slider ticks are felt.** A desktop's haptics ask for short, light effects:
   feedbackd's click is 12 ms at half strength, a slider's ticks 10 to 20 ms at under a fifth, and on the
@@ -241,7 +279,7 @@ Status of the cameras:
 | Front      | Samsung S5K3T2            | CSIPHY1, D-PHY, behind the CAM_SEL mux      | working |
 | Macro      | SK Hynix Hi-259           | CSIPHY2, combo mode (data lane 2, clock 3)  | working |
 | Ultrawide  | SK Hynix Hi-1337          | CSIPHY1, behind the CAM_SEL mux             | working (4208x3120, and 2096x1560 at 60 fps) |
-| Depth      | OmniVision OV02B1B        |                                             | no driver |
+| Depth      | OmniVision OV02B1B        | CSIPHY2, combo mode (data lane 0)           | working |
 
 ### CAMSS: every SM7150 CSIPHY needs `csiphy0_clk`
 
@@ -320,6 +358,10 @@ Status of the cameras:
   works, at 60 fps (frame length 1666).
 * **`media: i2c: imx682`, `media: i2c: s5k3t2`:** the main and front sensors, from
   [woodyst/surya-pmos](https://github.com/woodyst/surya-pmos).
+* **`media: i2c: ov02b1b`:** OmniVision OV02B1B, the 2 MP depth camera (RedLicorice). It shares CSIPHY2
+  with the macro camera in combo mode, on data lane 0. Exposure and gain are latched together (register
+  0xfe = 2). CAMSS starts only when every sensor in the device tree has bound, so `ov02b1b.ko` must be
+  installed, or no camera works.
 * **`media: dw9807-vcm`:** the main camera's DW9800 actuator gets its vcc (coil) supply. I2C errors
   on resume are non-fatal, and the regulator is no longer disabled twice.
 
@@ -335,8 +377,32 @@ The front and ultrawide sensors share CSIPHY1 through a board switch (pm6150 GPI
 * **Sensor nodes:** all four sensors and the actuator, each on its CSIPHY.
 * **Rotation:** 270 for the cameras.
 
+Fingerprint: Goodix GF316M through QSEECOM
+------------------------------------------
+
+The side sensor is wired to the application processor's SPI, but only Goodix's trusted app in QSEE can
+read and match it. The kernel side is in this tree:
+
+* **`tee: qseecom`** (Dawid Wróbel): a TEE driver that loads a QSEE application from firmware, stages it in
+  the QSECOM carveout, answers its listener requests through a supplicant and carries a client's commands
+  to it. RedLicorice added loading `cmnlib` before a 32-bit application, staging in the carveout, and the
+  whitelist-feature query at SCM probe.
+* **`input: misc: goodix-fp`** (Dawid Wróbel, `goodix,gf316m` by RedLicorice): power, reset and the touch
+  interrupt for the sensor.
+* **Device tree:** the sensor node (`firmware-name = "goodixfp"`). The board is dual-sourced (Goodix or FPC)
+  on the same pins; this node is the Goodix part.
+
+User space is not part of this tree: a QSEE supplicant and libfprint's Goodix driver, which speaks the
+trusted app's protocol, with Goodix's and Qualcomm's firmware from the phone itself. **Any process that can
+open the TEE client device can send any command to a loaded trusted app**, so `/dev/tee*` must be readable
+only by root and the fingerprint daemon.
+
 Known issues
 ------------
+
+* **Fingerprint:** user space is still being brought up; see Fingerprint.
+* **Not yet tested on the phone:** echo-cancelled capture, audio after an audio DSP restart, IR, microSD
+  card detect, the reboot modes and the crash logs.
 
 * **IMX682 probe at boot:** a bus timeout during its chip id read used to fail the probe, and with it
   every camera (CAMSS waits for all sensors). The probe now power-cycles the sensor and retries.
@@ -357,9 +423,10 @@ Linux) is in the [U-Boot README](u-boot/README.md#which-panel-does-my-phone-have
 Building
 --------
 
-The configuration the VibeOS releases ship is `arch/arm64/configs/surya_defconfig`: a complete `.config` of the
-7.2.15 tree, byte for byte what `make surya_defconfig` writes (and what the shipped kernel carries in its
-IKCONFIG data, readable with `scripts/extract-ikconfig`). Build it as a Debian package:
+The configuration of this version is `arch/arm64/configs/surya_defconfig`: a complete `.config` of the
+7.2.15 tree, byte for byte what `make surya_defconfig` writes (and what the built kernel carries in its
+IKCONFIG data, readable with `scripts/extract-ikconfig`). A released kernel's configuration is the
+`surya_defconfig` at its tag. Build it as a Debian package:
 
     make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out LOCALVERSION= surya_defconfig
     make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out LOCALVERSION=-surya -j$(nproc) bindeb-pkg
@@ -401,6 +468,11 @@ Credits
   buffer-flush fix.
 * **[Aospa-raphael-unofficial/linux](https://github.com/Aospa-raphael-unofficial/linux):** the IRIS1
   venus driver and the shared secure-domain SMMU page tables (snowf14k3).
+* **[RedLicorice/linux-surya](https://github.com/RedLicorice/linux-surya):** the depth camera, the
+  fingerprint sensor's device tree and QSEECOM fixes, echo-cancelled capture, audio after an ADSP restart,
+  the IR LED, microSD card detect, the reboot modes, ramoops and the fastrpc fixes.
+* **Dawid Wróbel:** the QSEECOM TEE driver and the Goodix SPI fingerprint driver.
+* **Loic Poulain:** the fastrpc dma_buf use-after-free fix.
 
 The original kernel README is in [`README`](README).
 
