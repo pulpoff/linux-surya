@@ -28,8 +28,8 @@ New in this version
 `7.2.15-24surya`: the fingerprint sensor, the depth camera and the rest of the device support from
 [RedLicorice/linux-surya](https://github.com/RedLicorice/linux-surya), echo-cancelled capture, and the call
 recording that VibeOS 0.1.7 and 0.1.8 already shipped. On the phone so far: all five cameras work, and call
-audio works both ways. The fingerprint's user space is still being brought up, and the rest is not yet tested
-on the phone (see Known issues).
+audio works both ways, and the fingerprint enrols in Settings and unlocks the lock screen (VibeOS 0.1.8+2).
+The rest is not yet tested on the phone (see Known issues).
 
 * **Fingerprint sensor (kernel side).** The side sensor is a Goodix GF316M behind Qualcomm's TrustZone (QSEE).
   The `goodix-fp` SPI driver powers it and passes on its touch interrupt, and the new QSEECOM TEE driver loads Goodix's
@@ -393,19 +393,29 @@ read and match it. The kernel side is in this tree:
   on the same pins; this node is the Goodix part.
 
 User space is not part of this tree: a QSEE supplicant and libfprint's Goodix driver, which speaks the
-trusted app's protocol, with Goodix's and Qualcomm's firmware from the phone itself. **Any process that can
+trusted app's protocol, with Goodix's and Qualcomm's firmware from the phone itself. VibeOS ships both since
+0.1.8+2 (libfprint `1:1.94.100-1+surya2` with the `goodixqsee` driver, `qsee-supplicant`, and
+`vibeos-fingerprint-qsee`, which copies the trusted apps from the phone's own firmware partition at first
+boot); their source is in [pulpoff/vibeos](https://github.com/pulpoff/vibeos) under `patches/libfprint`,
+`patches/qsee-supplicant` and `tools/vibeos-fingerprint-qsee`. Fingerprints are enrolled in Settings, Lock
+screen, Fingerprint, and unlock the lock screen. **Any process that can
 open the TEE client device can send any command to a loaded trusted app**, so `/dev/tee*` must be readable
 only by root and the fingerprint daemon.
 
 Known issues
 ------------
 
-* **Fingerprint:** user space is still being brought up; see Fingerprint.
+* **Fingerprint: keep trusted-app loads few.** Around 30 loads of `goodixfp` into QSEE in one boot have
+  hung TrustZone. fprintd loads it once each time it starts, so don't restart it in a loop.
 * **Not yet tested on the phone:** echo-cancelled capture, audio after an audio DSP restart, IR, microSD
   card detect, the reboot modes and the crash logs.
 
-* **IMX682 probe at boot:** a bus timeout during its chip id read used to fail the probe, and with it
-  every camera (CAMSS waits for all sensors). The probe now power-cycles the sensor and retries.
+* **IMX682 probe at boot:** at about 5 s into boot, CCI0 master 0 sometimes does not answer the IMX682's
+  chip id read at all. The probe power-cycles the sensor and retries ten times, then fails, and with it
+  every camera, because CAMSS waits for all five sensors. The same sensor binds at once when probed again
+  later (`echo 12-001a > /sys/bus/i2c/drivers/imx682/bind`). VibeOS's camera start-up (in its next POCO
+  install zip) waits for all five sensors and probes a missing one again before it loads CAMSS. A
+  kernel-side fix (deferring the probe after a failed id read) is still to come.
 * **Untested:** headset microphone and headphone output.
 * **Camera image quality:** no libcamera tuning yet.
 * **Sleep:** see Suspend.
