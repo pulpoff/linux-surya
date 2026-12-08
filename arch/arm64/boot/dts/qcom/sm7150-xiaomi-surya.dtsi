@@ -625,6 +625,92 @@
 	};
 };
 
+/*
+ * Passive trips at 75 and 85 C instead of the SoC's 90 and 95 C. With a 90 s busy load on
+ * cpu4-7 (two little and the two big cores) from 35 C, 90/95 throttled nothing at all: the big
+ * cores' zones reached 81 C and kept rising, the big cores at 2.30 GHz throughout. With 75/85
+ * they stay at 73-75 C, the big cores at 2.21 GHz on average.
+ */
+&cpu0_alert0 {
+	temperature = <75000>;
+};
+
+&cpu0_alert1 {
+	temperature = <85000>;
+};
+
+&cpu1_alert0 {
+	temperature = <75000>;
+};
+
+&cpu1_alert1 {
+	temperature = <85000>;
+};
+
+&cpu2_alert0 {
+	temperature = <75000>;
+};
+
+&cpu2_alert1 {
+	temperature = <85000>;
+};
+
+&cpu3_alert0 {
+	temperature = <75000>;
+};
+
+&cpu3_alert1 {
+	temperature = <85000>;
+};
+
+&cpu4_alert0 {
+	temperature = <75000>;
+};
+
+&cpu4_alert1 {
+	temperature = <85000>;
+};
+
+&cpu5_alert0 {
+	temperature = <75000>;
+};
+
+&cpu5_alert1 {
+	temperature = <85000>;
+};
+
+&cpu6_alert0 {
+	temperature = <75000>;
+};
+
+&cpu6_alert1 {
+	temperature = <85000>;
+};
+
+&cpu7_alert0 {
+	temperature = <75000>;
+};
+
+&cpu7_alert1 {
+	temperature = <85000>;
+};
+
+&cpu8_alert0 {
+	temperature = <75000>;
+};
+
+&cpu8_alert1 {
+	temperature = <85000>;
+};
+
+&cpu9_alert0 {
+	temperature = <75000>;
+};
+
+&cpu9_alert1 {
+	temperature = <85000>;
+};
+
 &tlmm {
 	cam_rear_default: cam-rear-default-state {
 		mclk-pins {
@@ -726,6 +812,15 @@
 	zap-shader {
 		firmware-name = "qcom/sm7150/xiaomi/surya/a615_zap.mbn";
 	};
+};
+
+/* The GPU's passive trip follows the CPUs': 80 instead of 95 C (not load-tested). */
+&gpuss0_alert0 {
+	temperature = <80000>;
+};
+
+&gpuss1_alert0 {
+	temperature = <80000>;
 };
 
 &i2c1 {
