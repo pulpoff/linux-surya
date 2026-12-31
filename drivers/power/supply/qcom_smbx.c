@@ -231,6 +231,9 @@ struct smb_init_register {
  * @gen:		Generation of SMBx hardware block
  * @current_step_size_ua: Step size of current limits in uA
  * @current_limit_max_ua: Maximum charging current in uA
+ * @float_voltage_min_uv: Float voltage of the register value 0
+ * @float_voltage_step_uv: Step size of the float voltage
+ * @float_voltage_max_uv: Highest float voltage the charger knows
  * @status_change_work: Worker to handle plug/unplug events
  * @cable_irq:		USB plugin IRQ
  * @wakeup_enabled:	If the cable IRQ will cause a wakeup
@@ -248,6 +251,9 @@ struct smb_chip {
 	enum smb_generation gen;
 	unsigned int current_step_size_ua;
 	unsigned int current_limit_max_ua;
+	int float_voltage_min_uv;
+	int float_voltage_step_uv;
+	int float_voltage_max_uv;
 
 	struct delayed_work status_change_work;
 	int cable_irq;
@@ -267,6 +273,9 @@ struct smb_match_data {
 	const struct smb_init_register *init_seq;
 	unsigned int current_step_size_ua;
 	unsigned int current_limit_max_ua;
+	int float_voltage_min_uv;
+	int float_voltage_step_uv;
+	int float_voltage_max_uv;
 };
 
 static enum power_supply_property smb_properties[] = {
@@ -1051,6 +1060,9 @@ struct smb_match_data pmi8998_match_data = {
 	.gen = SMB2,
 	.current_step_size_ua = 25000,
 	.current_limit_max_ua = 4800000,
+	.float_voltage_min_uv = 3487500,
+	.float_voltage_step_uv = 7500,
+	.float_voltage_max_uv = 4920000,
 };
 
 struct smb_match_data pm660_match_data = {
@@ -1060,6 +1072,9 @@ struct smb_match_data pm660_match_data = {
 	.gen = SMB2,
 	.current_step_size_ua = 25000,
 	.current_limit_max_ua = 4800000,
+	.float_voltage_min_uv = 3487500,
+	.float_voltage_step_uv = 7500,
+	.float_voltage_max_uv = 4920000,
 };
 
 struct smb_match_data pm8150b_match_data = {
@@ -1069,6 +1084,9 @@ struct smb_match_data pm8150b_match_data = {
 	.gen = SMB5,
 	.current_step_size_ua = 50000,
 	.current_limit_max_ua = 5000000,
+	.float_voltage_min_uv = 3600000,
+	.float_voltage_step_uv = 10000,
+	.float_voltage_max_uv = 4790000,
 };
 
 struct smb_match_data pm7250b_match_data = {
@@ -1078,6 +1096,9 @@ struct smb_match_data pm7250b_match_data = {
 	.gen = SMB5,
 	.current_step_size_ua = 50000,
 	.current_limit_max_ua = 5000000,
+	.float_voltage_min_uv = 3600000,
+	.float_voltage_step_uv = 10000,
+	.float_voltage_max_uv = 4790000,
 };
 
 
@@ -1123,6 +1144,33 @@ static int smb_init_irq(struct smb_chip *chip, int *irq, const char *name,
 	return 0;
 }
 
+/*
+ * The voltage the charger holds the battery at and never charges it above, with or
+ * without a running system. The two generations count it differently.
+ */
+static int smb_set_float_voltage(struct smb_chip *chip)
+{
+	int uv = chip->batt_info->constant_charge_voltage_max_uv;
+	int rc;
+
+	if (uv <= 0)
+		uv = chip->batt_info->voltage_max_design_uv;
+
+	if (uv < chip->float_voltage_min_uv || uv > chip->float_voltage_max_uv)
+		return dev_err_probe(chip->dev, -EINVAL,
+				     "float voltage %d uV outside %d-%d uV\n", uv,
+				     chip->float_voltage_min_uv, chip->float_voltage_max_uv);
+
+	/* rounded down: never above what was asked for */
+	rc = regmap_update_bits(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG,
+				FLOAT_VOLTAGE_SETTING_MASK,
+				(uv - chip->float_voltage_min_uv) / chip->float_voltage_step_uv);
+	if (rc < 0)
+		return dev_err_probe(chip->dev, rc, "Couldn't set vbat max\n");
+
+	return 0;
+}
+
 static int smb_probe(struct platform_device *pdev)
 {
 	struct power_supply_config supply_config = {};
@@ -1164,6 +1212,9 @@ static int smb_probe(struct platform_device *pdev)
 	chip->gen = match_data->gen;
 	chip->current_step_size_ua = match_data->current_step_size_ua;
 	chip->current_limit_max_ua = match_data->current_limit_max_ua;
+	chip->float_voltage_min_uv = match_data->float_voltage_min_uv;
+	chip->float_voltage_step_uv = match_data->float_voltage_step_uv;
+	chip->float_voltage_max_uv = match_data->float_voltage_max_uv;
 
 	dev_info(chip->dev, "Generation %s\n", chip->gen == SMB2 ? "SMB2" : "SMB5");
 
@@ -1203,11 +1254,9 @@ static int smb_probe(struct platform_device *pdev)
 		return dev_err_probe(chip->dev, rc,
 				     "Failed to init status change work\n");
 
-	rc = (chip->batt_info->voltage_max_design_uv - 3487500) / 7500 + 1;
-	rc = regmap_update_bits(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG,
-				FLOAT_VOLTAGE_SETTING_MASK, rc);
+	rc = smb_set_float_voltage(chip);
 	if (rc < 0)
-		return dev_err_probe(chip->dev, rc, "Couldn't set vbat max\n");
+		return rc;
 
 	rc = smb_init_irq(chip, &irq, "bat-ov", smb_handle_batt_overvoltage);
 	if (rc < 0)
