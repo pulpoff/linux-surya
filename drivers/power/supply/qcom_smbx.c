@@ -189,6 +189,13 @@ enum smb_generation {
 #define WDOG_TIMER_EN_ON_PLUGIN_BIT			BIT(1)
 
 #define SNARL_BARK_BITE_WD_CFG				0x653
+#define BITE_WDOG_DISABLE_CHARGING_CFG_BIT		BIT(7)
+#define SNARL_WDOG_TIMEOUT_MASK				GENMASK(6, 4)
+#define SNARL_WDOG_TIMEOUT_8S				(0x7 << 4)
+#define BARK_WDOG_TIMEOUT_MASK				GENMASK(3, 2)
+#define BARK_WDOG_TIMEOUT_128S				(0x3 << 2)
+#define BITE_WDOG_TIMEOUT_MASK				GENMASK(1, 0)
+#define BITE_WDOG_TIMEOUT_8S				0x3
 
 #define AICL_RERUN_TIME_CFG				0x661
 #define AICL_RERUN_TIME_MASK				GENMASK(1, 0)
@@ -860,7 +867,7 @@ static irqreturn_t smb_handle_wdog_bark(int irq, void *data)
 
 	power_supply_changed(chip->chg_psy);
 
-	rc = regmap_write(chip->regmap, BARK_BITE_WDOG_PET,
+	rc = regmap_write(chip->regmap, chip->base + BARK_BITE_WDOG_PET,
 			  BARK_BITE_WDOG_PET_BIT);
 	if (rc < 0)
 		dev_err(chip->dev, "Couldn't pet the dog rc=%d\n", rc);
@@ -940,12 +947,19 @@ static const struct smb_init_register smb5_init_seq[] = {
 	{ .addr = USBIN_LOAD_CFG,
 	  .mask = ICL_OVERRIDE_AFTER_APSD_BIT,
 	  .val = 0 },
-	/* Disable watchdog */
-	{ .addr = SNARL_BARK_BITE_WD_CFG, .mask = 0xff, .val = 0 },
+	/*
+	 * With a cable in, the charger asks every 128 s whether the system still runs
+	 * (smb_handle_wdog_bark()), and stops charging when nobody answers for 8 s.
+	 */
+	{ .addr = SNARL_BARK_BITE_WD_CFG,
+	  .mask = BITE_WDOG_DISABLE_CHARGING_CFG_BIT | SNARL_WDOG_TIMEOUT_MASK |
+		  BARK_WDOG_TIMEOUT_MASK | BITE_WDOG_TIMEOUT_MASK,
+	  .val = BITE_WDOG_DISABLE_CHARGING_CFG_BIT | SNARL_WDOG_TIMEOUT_8S |
+		 BARK_WDOG_TIMEOUT_128S | BITE_WDOG_TIMEOUT_8S },
 	{ .addr = WD_CFG,
 	  .mask = WATCHDOG_TRIGGER_AFP_EN_BIT | WDOG_TIMER_EN_ON_PLUGIN_BIT |
 		  BARK_WDOG_INT_EN_BIT,
-	  .val = 0 },
+	  .val = WDOG_TIMER_EN_ON_PLUGIN_BIT | BARK_WDOG_INT_EN_BIT },
 	/*
 	 * Enable Automatic Input Current Limit, this will slowly ramp up the current
 	 * When connected to a wall charger, and automatically stop when it detects
@@ -1274,6 +1288,13 @@ static int smb_probe(struct platform_device *pdev)
 	rc = smb_init_irq(chip, &irq, "wdog-bark", smb_handle_wdog_bark);
 	if (rc < 0)
 		return rc;
+
+	/* On a cable a sleeping system has to wake for it, or charging stops */
+	if (chip->gen == SMB5) {
+		rc = enable_irq_wake(irq);
+		if (rc < 0)
+			dev_warn(chip->dev, "watchdog can't wake the system: %d\n", rc);
+	}
 
 	devm_device_init_wakeup(chip->dev);
 
