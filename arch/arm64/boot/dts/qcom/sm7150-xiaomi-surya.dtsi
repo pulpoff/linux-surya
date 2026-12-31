@@ -377,6 +377,14 @@
 
 &battery {
 	charge-full-design-microamp-hours = <5160000>;
+	/*
+	 * Where the charger itself stops: 86 to 88 % by the discharge curve of this cell in
+	 * Xiaomi's kernel (batterydata-M703-PM7150B-ATL-5160mah.dtsi, pc-temp-v2-lut: 90 %
+	 * is 4.309 to 4.317 V from 0 to 50 degrees). The gauge reads some 25 mV more than
+	 * the charger holds. A phone that is always on a cable is not kept full, whatever
+	 * runs on it.
+	 */
+	constant-charge-voltage-max-microvolt = <4270000>;
 };
 
 &cci0_i2c0 {
