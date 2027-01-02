@@ -231,8 +231,11 @@ struct fastrpc_map {
 	u64 len;
 	u64 raddr;
 	u32 attr;
-	/* Stays mapped until the user is released: the DSP process' own image, and what was mapped with MEM_MAP */
-	bool kept;
+	/*
+	 * References that stay until the user is released, or until MEM_UNMAP takes them back: one for the DSP process'
+	 * own image, one for every MEM_MAP (under the user's lock)
+	 */
+	unsigned int kept;
 	struct kref refcount;
 };
 
@@ -613,6 +616,7 @@ static void fastrpc_channel_exit(struct fastrpc_channel_ctx *cctx)
 }
 
 static void fastrpc_context_put(struct fastrpc_invoke_ctx *ctx);
+static void fastrpc_put_kept_maps(struct fastrpc_user *fl);
 
 static void fastrpc_user_free(struct kref *ref)
 {
@@ -635,6 +639,8 @@ static void fastrpc_user_free(struct kref *ref)
 		fastrpc_context_put(ctx);
 	}
 
+	/* A map can have several of these; what is left then has one reference */
+	fastrpc_put_kept_maps(fl);
 	list_for_each_entry_safe(map, m, &fl->maps, node)
 		fastrpc_map_put(map);
 
@@ -1786,8 +1792,11 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 	if (err)
 		goto err_invoke;
 
-	if (map)
-		map->kept = true;
+	if (map) {
+		spin_lock(&fl->lock);
+		map->kept++;
+		spin_unlock(&fl->lock);
+	}
 	mutex_unlock(&fl->mutex);
 	kfree(args);
 
@@ -1865,7 +1874,7 @@ static void fastrpc_put_kept_maps(struct fastrpc_user *fl)
 		spin_lock(&fl->lock);
 		list_for_each_entry(map, &fl->maps, node) {
 			if (map->kept) {
-				map->kept = false;
+				map->kept--;
 				found = true;
 				break;
 			}
@@ -2360,15 +2369,17 @@ err_assign:
 static int fastrpc_req_mem_unmap_impl(struct fastrpc_user *fl, struct fastrpc_mem_unmap *req)
 {
 	struct fastrpc_invoke_args args[1] = { [0] = { 0 } };
-	struct fastrpc_map *map = NULL, *iter, *m;
+	struct fastrpc_map *map = NULL, *iter;
 	struct fastrpc_mem_unmap_req_msg req_msg = { 0 };
 	int err = 0;
 	u32 sc;
 	struct device *dev = fl->sctx->dev;
 
 	spin_lock(&fl->lock);
-	list_for_each_entry_safe(iter, m, &fl->maps, node) {
-		if ((req->fd < 0 || iter->fd == req->fd) && (iter->raddr == req->vaddr)) {
+	list_for_each_entry(iter, &fl->maps, node) {
+		if (iter->kept && (req->fd < 0 || iter->fd == req->fd) && iter->raddr == req->vaddr) {
+			/* The reference is ours now: another thread with the same address must not put it too */
+			iter->kept--;
 			map = iter;
 			break;
 		}
@@ -2394,9 +2405,11 @@ static int fastrpc_req_mem_unmap_impl(struct fastrpc_user *fl, struct fastrpc_me
 				      &args[0]);
 	if (err) {
 		dev_err(dev, "unmmap\tpt fd = %d, 0x%09llx error\n",  map->fd, map->raddr);
+		spin_lock(&fl->lock);
+		map->kept++;
+		spin_unlock(&fl->lock);
 		return err;
 	}
-	map->kept = false;
 	fastrpc_map_put(map);
 
 	return 0;
@@ -2468,8 +2481,10 @@ static int fastrpc_req_mem_map(struct fastrpc_user *fl, char __user *argp)
 	}
 
 	/* update the buffer to be able to deallocate the memory on the DSP */
+	spin_lock(&fl->lock);
 	map->raddr = rsp_msg.vaddr;
-	map->kept = true;
+	map->kept++;
+	spin_unlock(&fl->lock);
 
 	/* let the client know the address to use */
 	req.vaddrout = rsp_msg.vaddr;
