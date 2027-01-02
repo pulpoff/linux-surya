@@ -2152,6 +2152,24 @@ static int fastrpc_get_dsp_info(struct fastrpc_user *fl, char __user *argp)
 	return 0;
 }
 
+/* Keep a buffer the DSP has: until it is unmapped, or its owner is released, or the DSP is gone */
+static void fastrpc_mmap_keep(struct fastrpc_user *fl, struct fastrpc_buf *buf, bool remote_heap)
+{
+	struct fastrpc_channel_ctx *cctx = fl->cctx;
+	unsigned long flags;
+
+	if (remote_heap) {
+		/* the static PD keeps using it after this process is gone */
+		spin_lock_irqsave(&cctx->lock, flags);
+		list_add_tail(&buf->node, &cctx->remote_heap_maps);
+		spin_unlock_irqrestore(&cctx->lock, flags);
+	} else {
+		spin_lock(&fl->lock);
+		list_add_tail(&buf->node, &fl->mmaps);
+		spin_unlock(&fl->lock);
+	}
+}
+
 static int fastrpc_req_munmap_impl(struct fastrpc_user *fl, struct fastrpc_buf *buf)
 {
 	struct fastrpc_invoke_args args[1] = { [0] = { 0 } };
@@ -2224,15 +2242,8 @@ static int fastrpc_req_munmap(struct fastrpc_user *fl, char __user *argp)
 	}
 
 	err = fastrpc_req_munmap_impl(fl, buf);
-	if (err && heap_map) {
-		spin_lock_irqsave(&cctx->lock, flags);
-		list_add_tail(&buf->node, &cctx->remote_heap_maps);
-		spin_unlock_irqrestore(&cctx->lock, flags);
-	} else if (err) {
-		spin_lock(&fl->lock);
-		list_add_tail(&buf->node, &fl->mmaps);
-		spin_unlock(&fl->lock);
-	}
+	if (err)
+		fastrpc_mmap_keep(fl, buf, heap_map);
 
 	return err;
 }
@@ -2246,7 +2257,6 @@ static int fastrpc_req_mmap(struct fastrpc_user *fl, char __user *argp)
 	struct fastrpc_phy_page pages;
 	struct fastrpc_req_mmap req;
 	struct device *dev = fl->sctx->dev;
-	unsigned long flags;
 	int err;
 	u32 sc;
 
@@ -2336,21 +2346,13 @@ static int fastrpc_req_mmap(struct fastrpc_user *fl, char __user *argp)
 	dev_dbg(dev, "mmap\t\tpt 0x%09lx OK [len 0x%08llx]\n",
 		buf->raddr, buf->size);
 
-	if (req.flags == ADSP_MMAP_REMOTE_HEAP_ADDR) {
-		/* the static PD keeps using it after this process is gone */
-		spin_lock_irqsave(&fl->cctx->lock, flags);
-		list_add_tail(&buf->node, &fl->cctx->remote_heap_maps);
-		spin_unlock_irqrestore(&fl->cctx->lock, flags);
-	} else {
-		spin_lock(&fl->lock);
-		list_add_tail(&buf->node, &fl->mmaps);
-		spin_unlock(&fl->lock);
-	}
+	fastrpc_mmap_keep(fl, buf, req.flags == ADSP_MMAP_REMOTE_HEAP_ADDR);
 
 	return 0;
 
 err_assign:
-	fastrpc_req_munmap_impl(fl, buf);
+	if (fastrpc_req_munmap_impl(fl, buf))
+		fastrpc_mmap_keep(fl, buf, req.flags == ADSP_MMAP_REMOTE_HEAP_ADDR);
 
 	return err;
 }
@@ -2474,8 +2476,9 @@ static int fastrpc_req_mem_map(struct fastrpc_user *fl, char __user *argp)
 
 	if (copy_to_user((void __user *)argp, &req, sizeof(req))) {
 		/* unmap the memory and release the buffer */
+		req_unmap.fd = req.fd;
 		req_unmap.vaddr = (uintptr_t) rsp_msg.vaddr;
-		req_unmap.length = map->len;
+		req_unmap.length = pages.size;
 		fastrpc_req_mem_unmap_impl(fl, &req_unmap);
 		return -EFAULT;
 	}
