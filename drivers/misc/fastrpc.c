@@ -1597,8 +1597,10 @@ static int fastrpc_init_create_static_process(struct fastrpc_user *fl,
 	if (!fl->cctx->remote_heap) {
 		err = fastrpc_remote_heap_alloc(fl, fl->sctx->dev, init.memlen,
 						&fl->cctx->remote_heap);
-		if (err)
+		if (err) {
+			mutex_unlock(&fl->cctx->remote_heap_lock);
 			goto err_name;
+		}
 		heap_new = true;
 
 		/* Map if we have any heap VMIDs associated with this ADSP Static Process. */
