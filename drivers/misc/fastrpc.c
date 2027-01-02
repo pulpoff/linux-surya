@@ -15,12 +15,15 @@
 #include <linux/of_address.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/rcupdate.h>
 #include <linux/sort.h>
 #include <linux/of_platform.h>
+#include <linux/overflow.h>
 #include <linux/rpmsg.h>
 #include <linux/rwsem.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <uapi/misc/fastrpc.h>
 #include <linux/of_reserved_mem.h>
@@ -229,8 +232,11 @@ struct fastrpc_map {
 	u64 len;
 	u64 raddr;
 	u32 attr;
-	/* Stays mapped until the user is released: the DSP process' own image, and what was mapped with MEM_MAP */
-	bool kept;
+	/*
+	 * References that stay until the user is released, or until MEM_UNMAP takes them back: one for the DSP process'
+	 * own image, one for every MEM_MAP (under the user's lock)
+	 */
+	unsigned int kept;
 	struct kref refcount;
 };
 
@@ -351,6 +357,9 @@ struct fastrpc_user {
 	/* Reference count */
 	struct kref refcount;
 };
+
+/* Our own, so that fastrpc_exit() can wait for the last work in it */
+static struct workqueue_struct *fastrpc_wq;
 
 /* Extract SMMU PA from consolidated IOVA */
 static inline dma_addr_t fastrpc_ipa_to_dma_addr(struct fastrpc_channel_ctx *cctx, dma_addr_t iova)
@@ -608,6 +617,7 @@ static void fastrpc_channel_exit(struct fastrpc_channel_ctx *cctx)
 }
 
 static void fastrpc_context_put(struct fastrpc_invoke_ctx *ctx);
+static void fastrpc_put_kept_maps(struct fastrpc_user *fl);
 
 static void fastrpc_user_free(struct kref *ref)
 {
@@ -630,6 +640,8 @@ static void fastrpc_user_free(struct kref *ref)
 		fastrpc_context_put(ctx);
 	}
 
+	/* A map can have several of these; what is left then has one reference */
+	fastrpc_put_kept_maps(fl);
 	list_for_each_entry_safe(map, m, &fl->maps, node)
 		fastrpc_map_put(map);
 
@@ -719,20 +731,34 @@ static int olaps_cmp(const void *a, const void *b)
 	return st == 0 ? ed : st;
 }
 
-static void fastrpc_get_buff_overlaps(struct fastrpc_invoke_ctx *ctx)
+/* Goes through the payload buffer; a buffer with an fd is mapped where it is */
+static bool fastrpc_arg_is_copied(const struct fastrpc_invoke_args *arg)
+{
+	return arg->fd == 0 || arg->fd == -1;
+}
+
+static int fastrpc_get_buff_overlaps(struct fastrpc_invoke_ctx *ctx)
 {
 	u64 max_end = 0;
 	int i;
 
 	for (i = 0; i < ctx->nbufs; ++i) {
 		ctx->olaps[i].start = ctx->args[i].ptr;
-		ctx->olaps[i].end = ctx->olaps[i].start + ctx->args[i].length;
+		if (check_add_overflow(ctx->args[i].ptr, ctx->args[i].length, &ctx->olaps[i].end))
+			return -EINVAL;
+		/* All of them together must not wrap either, and each part is counted in an int */
+		if (fastrpc_arg_is_copied(&ctx->args[i]) && ctx->args[i].length > INT_MAX)
+			return -EINVAL;
 		ctx->olaps[i].raix = i;
 	}
 
 	sort(ctx->olaps, ctx->nbufs, sizeof(*ctx->olaps), olaps_cmp, NULL);
 
 	for (i = 0; i < ctx->nbufs; ++i) {
+		/* Takes no room in the payload, so nothing can lie inside it there */
+		if (!fastrpc_arg_is_copied(&ctx->args[ctx->olaps[i].raix]))
+			continue;
+
 		/* Falling inside previous range */
 		if (ctx->olaps[i].start < max_end) {
 			ctx->olaps[i].mstart = max_end;
@@ -753,6 +779,8 @@ static void fastrpc_get_buff_overlaps(struct fastrpc_invoke_ctx *ctx)
 			max_end = ctx->olaps[i].end;
 		}
 	}
+
+	return 0;
 }
 
 static struct fastrpc_invoke_ctx *fastrpc_context_alloc(
@@ -787,7 +815,13 @@ static struct fastrpc_invoke_ctx *fastrpc_context_alloc(
 			return ERR_PTR(-ENOMEM);
 		}
 		ctx->args = args;
-		fastrpc_get_buff_overlaps(ctx);
+		ret = fastrpc_get_buff_overlaps(ctx);
+		if (ret) {
+			kfree(ctx->olaps);
+			kfree(ctx->maps);
+			kfree(ctx);
+			return ERR_PTR(ret);
+		}
 	}
 
 	/* Released in fastrpc_context_put() */
@@ -1047,7 +1081,7 @@ static int fastrpc_map_attach(struct fastrpc_user *fl, int fd,
 		dev_dbg(sess->dev, "Bad size passed len 0x%llx map size 0x%llx\n",
 				len, map->size);
 		err = -EINVAL;
-		goto map_err;
+		goto get_err;
 	}
 	map->va = sg_virt(map->table->sgl);
 	map->len = len;
@@ -1064,14 +1098,15 @@ static int fastrpc_map_attach(struct fastrpc_user *fl, int fd,
 		dst_perms[0].perm = QCOM_SCM_PERM_RW;
 		dst_perms[1].vmid = fl->cctx->vmperms[0].vmid;
 		dst_perms[1].perm = QCOM_SCM_PERM_RWX;
-		map->attr = attr;
 		err = qcom_scm_assign_mem(map->dma_addr, (u64)map->len, &src_perms, dst_perms, 2);
 		if (err) {
 			dev_err(sess->dev,
 				"Failed to assign memory with dma_addr %pad size 0x%llx err %d\n",
 				&map->dma_addr, map->len, err);
-			goto map_err;
+			goto get_err;
 		}
+		/* Only now is there something to take back from the DSP */
+		map->attr = attr;
 	}
 	spin_lock(&fl->lock);
 	list_add_tail(&map->node, &fl->maps);
@@ -1148,7 +1183,7 @@ static u64 fastrpc_get_payload_size(struct fastrpc_invoke_ctx *ctx, int metalen)
 	for (oix = 0; oix < ctx->nbufs; oix++) {
 		int i = ctx->olaps[oix].raix;
 
-		if (ctx->args[i].fd == 0 || ctx->args[i].fd == -1) {
+		if (fastrpc_arg_is_copied(&ctx->args[i])) {
 
 			if (ctx->olaps[oix].offset == 0)
 				size = ALIGN(size, FASTRPC_ALIGN);
@@ -1715,6 +1750,13 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 		goto err;
 	}
 
+	/* One process for a file: the memory of a second one would take the place of the first one's, still in use */
+	mutex_lock(&fl->mutex);
+	if (fl->init_mem) {
+		err = -EBUSY;
+		goto err_unlock;
+	}
+
 	inbuf.client_id = fl->client_id;
 	inbuf.namelen = strlen(current->comm) + 1;
 	inbuf.filelen = init.filelen;
@@ -1726,7 +1768,7 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 	if (init.filelen && init.filefd) {
 		err = fastrpc_map_create(fl, init.filefd, init.filelen, 0, &map);
 		if (err)
-			goto err;
+			goto err_unlock;
 	}
 
 	memlen = ALIGN(max(INIT_FILELEN_MAX, (int)init.filelen * 4),
@@ -1773,8 +1815,12 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 	if (err)
 		goto err_invoke;
 
-	if (map)
-		map->kept = true;
+	if (map) {
+		spin_lock(&fl->lock);
+		map->kept++;
+		spin_unlock(&fl->lock);
+	}
+	mutex_unlock(&fl->mutex);
 	kfree(args);
 
 	return 0;
@@ -1784,6 +1830,8 @@ err_invoke:
 	fastrpc_buf_free(imem);
 err_alloc:
 	fastrpc_map_put(map);
+err_unlock:
+	mutex_unlock(&fl->mutex);
 err:
 	kfree(args);
 
@@ -1849,7 +1897,7 @@ static void fastrpc_put_kept_maps(struct fastrpc_user *fl)
 		spin_lock(&fl->lock);
 		list_for_each_entry(map, &fl->maps, node) {
 			if (map->kept) {
-				map->kept = false;
+				map->kept--;
 				found = true;
 				break;
 			}
@@ -2136,6 +2184,24 @@ static int fastrpc_get_dsp_info(struct fastrpc_user *fl, char __user *argp)
 	return 0;
 }
 
+/* Keep a buffer the DSP has: until it is unmapped, or its owner is released, or the DSP is gone */
+static void fastrpc_mmap_keep(struct fastrpc_user *fl, struct fastrpc_buf *buf, bool remote_heap)
+{
+	struct fastrpc_channel_ctx *cctx = fl->cctx;
+	unsigned long flags;
+
+	if (remote_heap) {
+		/* the static PD keeps using it after this process is gone */
+		spin_lock_irqsave(&cctx->lock, flags);
+		list_add_tail(&buf->node, &cctx->remote_heap_maps);
+		spin_unlock_irqrestore(&cctx->lock, flags);
+	} else {
+		spin_lock(&fl->lock);
+		list_add_tail(&buf->node, &fl->mmaps);
+		spin_unlock(&fl->lock);
+	}
+}
+
 static int fastrpc_req_munmap_impl(struct fastrpc_user *fl, struct fastrpc_buf *buf)
 {
 	struct fastrpc_invoke_args args[1] = { [0] = { 0 } };
@@ -2208,15 +2274,8 @@ static int fastrpc_req_munmap(struct fastrpc_user *fl, char __user *argp)
 	}
 
 	err = fastrpc_req_munmap_impl(fl, buf);
-	if (err && heap_map) {
-		spin_lock_irqsave(&cctx->lock, flags);
-		list_add_tail(&buf->node, &cctx->remote_heap_maps);
-		spin_unlock_irqrestore(&cctx->lock, flags);
-	} else if (err) {
-		spin_lock(&fl->lock);
-		list_add_tail(&buf->node, &fl->mmaps);
-		spin_unlock(&fl->lock);
-	}
+	if (err)
+		fastrpc_mmap_keep(fl, buf, heap_map);
 
 	return err;
 }
@@ -2230,7 +2289,6 @@ static int fastrpc_req_mmap(struct fastrpc_user *fl, char __user *argp)
 	struct fastrpc_phy_page pages;
 	struct fastrpc_req_mmap req;
 	struct device *dev = fl->sctx->dev;
-	unsigned long flags;
 	int err;
 	u32 sc;
 
@@ -2316,24 +2374,17 @@ static int fastrpc_req_mmap(struct fastrpc_user *fl, char __user *argp)
 		goto err_assign;
 	}
 
-	if (req.flags == ADSP_MMAP_REMOTE_HEAP_ADDR) {
-		/* the static PD keeps using it after this process is gone */
-		spin_lock_irqsave(&fl->cctx->lock, flags);
-		list_add_tail(&buf->node, &fl->cctx->remote_heap_maps);
-		spin_unlock_irqrestore(&fl->cctx->lock, flags);
-	} else {
-		spin_lock(&fl->lock);
-		list_add_tail(&buf->node, &fl->mmaps);
-		spin_unlock(&fl->lock);
-	}
-
+	/* On a list, another thread can unmap and free it */
 	dev_dbg(dev, "mmap\t\tpt 0x%09lx OK [len 0x%08llx]\n",
 		buf->raddr, buf->size);
+
+	fastrpc_mmap_keep(fl, buf, req.flags == ADSP_MMAP_REMOTE_HEAP_ADDR);
 
 	return 0;
 
 err_assign:
-	fastrpc_req_munmap_impl(fl, buf);
+	if (fastrpc_req_munmap_impl(fl, buf))
+		fastrpc_mmap_keep(fl, buf, req.flags == ADSP_MMAP_REMOTE_HEAP_ADDR);
 
 	return err;
 }
@@ -2341,15 +2392,17 @@ err_assign:
 static int fastrpc_req_mem_unmap_impl(struct fastrpc_user *fl, struct fastrpc_mem_unmap *req)
 {
 	struct fastrpc_invoke_args args[1] = { [0] = { 0 } };
-	struct fastrpc_map *map = NULL, *iter, *m;
+	struct fastrpc_map *map = NULL, *iter;
 	struct fastrpc_mem_unmap_req_msg req_msg = { 0 };
 	int err = 0;
 	u32 sc;
 	struct device *dev = fl->sctx->dev;
 
 	spin_lock(&fl->lock);
-	list_for_each_entry_safe(iter, m, &fl->maps, node) {
-		if ((req->fd < 0 || iter->fd == req->fd) && (iter->raddr == req->vaddr)) {
+	list_for_each_entry(iter, &fl->maps, node) {
+		if (iter->kept && (req->fd < 0 || iter->fd == req->fd) && iter->raddr == req->vaddr) {
+			/* The reference is ours now: another thread with the same address must not put it too */
+			iter->kept--;
 			map = iter;
 			break;
 		}
@@ -2375,9 +2428,11 @@ static int fastrpc_req_mem_unmap_impl(struct fastrpc_user *fl, struct fastrpc_me
 				      &args[0]);
 	if (err) {
 		dev_err(dev, "unmmap\tpt fd = %d, 0x%09llx error\n",  map->fd, map->raddr);
+		spin_lock(&fl->lock);
+		map->kept++;
+		spin_unlock(&fl->lock);
 		return err;
 	}
-	map->kept = false;
 	fastrpc_map_put(map);
 
 	return 0;
@@ -2449,16 +2504,19 @@ static int fastrpc_req_mem_map(struct fastrpc_user *fl, char __user *argp)
 	}
 
 	/* update the buffer to be able to deallocate the memory on the DSP */
+	spin_lock(&fl->lock);
 	map->raddr = rsp_msg.vaddr;
-	map->kept = true;
+	map->kept++;
+	spin_unlock(&fl->lock);
 
 	/* let the client know the address to use */
 	req.vaddrout = rsp_msg.vaddr;
 
 	if (copy_to_user((void __user *)argp, &req, sizeof(req))) {
 		/* unmap the memory and release the buffer */
+		req_unmap.fd = req.fd;
 		req_unmap.vaddr = (uintptr_t) rsp_msg.vaddr;
-		req_unmap.length = map->len;
+		req_unmap.length = pages.size;
 		fastrpc_req_mem_unmap_impl(fl, &req_unmap);
 		return -EFAULT;
 	}
@@ -2531,6 +2589,7 @@ out:
 }
 
 static const struct file_operations fastrpc_fops = {
+	.owner = THIS_MODULE,
 	.open = fastrpc_device_open,
 	.release = fastrpc_device_release,
 	.unlocked_ioctl = fastrpc_device_ioctl,
@@ -2682,6 +2741,8 @@ static const struct fastrpc_soc_data default_soc_data = {
 	.dma_addr_bits_default = 32,
 };
 
+static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev);
+
 static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 {
 	struct device *rdev = &rpdev->dev;
@@ -2768,7 +2829,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 
 	err = of_platform_populate(rdev->of_node, NULL, NULL, rdev);
 	if (err)
-		goto err_depopulate;
+		goto err_remove;
 
 	/* Last: a file may be opened as soon as the nodes are there, and it needs all of the above */
 	switch (domain_id) {
@@ -2779,7 +2840,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 		data->unsigned_support = false;
 		err = fastrpc_device_register(rdev, data, secure_dsp, domain);
 		if (err)
-			goto err_depopulate;
+			goto err_remove;
 		break;
 	case CDSP_DOMAIN_ID:
 	case GDSP_DOMAIN_ID:
@@ -2787,27 +2848,23 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 		/* Create both device nodes so that we can allow both Signed and Unsigned PD */
 		err = fastrpc_device_register(rdev, data, true, domain);
 		if (err)
-			goto err_depopulate;
+			goto err_remove;
 
 		err = fastrpc_device_register(rdev, data, false, domain);
 		if (err)
-			goto err_deregister_fdev;
+			goto err_remove;
 		break;
 	default:
 		err = -EINVAL;
-		goto err_depopulate;
+		goto err_remove;
 	}
 
 	return 0;
 
-err_deregister_fdev:
-	if (data->fdevice)
-		misc_deregister(&data->fdevice->miscdev);
-	if (data->secure_fdevice)
-		misc_deregister(&data->secure_fdevice->miscdev);
-
-err_depopulate:
-	of_platform_depopulate(rdev);
+err_remove:
+	/* The first node may be open already, and its file then holds the channel and memory of the session devices */
+	fastrpc_rpmsg_remove(rpdev);
+	return err;
 
 err_free_data:
 	kfree(data);
@@ -2828,7 +2885,7 @@ static void fastrpc_answer_all(struct fastrpc_channel_ctx *cctx)
 		ctx->retval = -EPIPE;
 		complete(&ctx->work);
 		if (test_and_clear_bit(FASTRPC_CTX_SENT, &ctx->flags))
-			schedule_work(&ctx->put_work);
+			queue_work(fastrpc_wq, &ctx->put_work);
 	}
 }
 
@@ -2909,13 +2966,17 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 
 	of_platform_depopulate(&rpdev->dev);
 
+	/* When only the driver goes, the DSP is still there and can answer until the endpoint is closed, after us */
+	dev_set_drvdata(&rpdev->dev, NULL);
+	synchronize_rcu();
+
 	fastrpc_channel_ctx_put(cctx);
 }
 
 static int fastrpc_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
 				  int len, void *priv, u32 addr)
 {
-	struct fastrpc_channel_ctx *cctx = dev_get_drvdata(&rpdev->dev);
+	struct fastrpc_channel_ctx *cctx;
 	struct fastrpc_invoke_rsp *rsp = data;
 	struct fastrpc_invoke_ctx *ctx;
 	unsigned long flags;
@@ -2924,6 +2985,9 @@ static int fastrpc_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
 	if (len < sizeof(*rsp))
 		return -EINVAL;
 
+	/* fastrpc_rpmsg_remove() waits for us before it lets go of the channel */
+	guard(rcu)();
+	cctx = dev_get_drvdata(&rpdev->dev);
 	if (!cctx)
 		return -ENODEV;
 
@@ -2949,7 +3013,7 @@ static int fastrpc_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
 	 * interrupt context so schedule it through a worker thread to
 	 * avoid a kernel BUG.
 	 */
-	schedule_work(&ctx->put_work);
+	queue_work(fastrpc_wq, &ctx->put_work);
 
 	return 0;
 }
@@ -2975,9 +3039,14 @@ static int fastrpc_init(void)
 {
 	int ret;
 
+	fastrpc_wq = alloc_workqueue("fastrpc", WQ_UNBOUND, 0);
+	if (!fastrpc_wq)
+		return -ENOMEM;
+
 	ret = platform_driver_register(&fastrpc_cb_driver);
 	if (ret < 0) {
 		pr_err("fastrpc: failed to register cb driver\n");
+		destroy_workqueue(fastrpc_wq);
 		return ret;
 	}
 
@@ -2985,6 +3054,7 @@ static int fastrpc_init(void)
 	if (ret < 0) {
 		pr_err("fastrpc: failed to register rpmsg driver\n");
 		platform_driver_unregister(&fastrpc_cb_driver);
+		destroy_workqueue(fastrpc_wq);
 		return ret;
 	}
 
@@ -2996,6 +3066,7 @@ static void fastrpc_exit(void)
 {
 	platform_driver_unregister(&fastrpc_cb_driver);
 	unregister_rpmsg_driver(&fastrpc_driver);
+	destroy_workqueue(fastrpc_wq);
 }
 module_exit(fastrpc_exit);
 
