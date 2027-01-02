@@ -2317,6 +2317,10 @@ static int fastrpc_req_mmap(struct fastrpc_user *fl, char __user *argp)
 		goto err_assign;
 	}
 
+	/* On a list, another thread can unmap and free it */
+	dev_dbg(dev, "mmap\t\tpt 0x%09lx OK [len 0x%08llx]\n",
+		buf->raddr, buf->size);
+
 	if (req.flags == ADSP_MMAP_REMOTE_HEAP_ADDR) {
 		/* the static PD keeps using it after this process is gone */
 		spin_lock_irqsave(&fl->cctx->lock, flags);
@@ -2327,9 +2331,6 @@ static int fastrpc_req_mmap(struct fastrpc_user *fl, char __user *argp)
 		list_add_tail(&buf->node, &fl->mmaps);
 		spin_unlock(&fl->lock);
 	}
-
-	dev_dbg(dev, "mmap\t\tpt 0x%09lx OK [len 0x%08llx]\n",
-		buf->raddr, buf->size);
 
 	return 0;
 
