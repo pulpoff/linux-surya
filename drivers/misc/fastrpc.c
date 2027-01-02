@@ -2690,6 +2690,8 @@ static const struct fastrpc_soc_data default_soc_data = {
 	.dma_addr_bits_default = 32,
 };
 
+static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev);
+
 static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 {
 	struct device *rdev = &rpdev->dev;
@@ -2776,7 +2778,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 
 	err = of_platform_populate(rdev->of_node, NULL, NULL, rdev);
 	if (err)
-		goto err_depopulate;
+		goto err_remove;
 
 	/* Last: a file may be opened as soon as the nodes are there, and it needs all of the above */
 	switch (domain_id) {
@@ -2787,7 +2789,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 		data->unsigned_support = false;
 		err = fastrpc_device_register(rdev, data, secure_dsp, domain);
 		if (err)
-			goto err_depopulate;
+			goto err_remove;
 		break;
 	case CDSP_DOMAIN_ID:
 	case GDSP_DOMAIN_ID:
@@ -2795,27 +2797,23 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 		/* Create both device nodes so that we can allow both Signed and Unsigned PD */
 		err = fastrpc_device_register(rdev, data, true, domain);
 		if (err)
-			goto err_depopulate;
+			goto err_remove;
 
 		err = fastrpc_device_register(rdev, data, false, domain);
 		if (err)
-			goto err_deregister_fdev;
+			goto err_remove;
 		break;
 	default:
 		err = -EINVAL;
-		goto err_depopulate;
+		goto err_remove;
 	}
 
 	return 0;
 
-err_deregister_fdev:
-	if (data->fdevice)
-		misc_deregister(&data->fdevice->miscdev);
-	if (data->secure_fdevice)
-		misc_deregister(&data->secure_fdevice->miscdev);
-
-err_depopulate:
-	of_platform_depopulate(rdev);
+err_remove:
+	/* The first node may be open already, and its file then holds the channel and memory of the session devices */
+	fastrpc_rpmsg_remove(rpdev);
+	return err;
 
 err_free_data:
 	kfree(data);
