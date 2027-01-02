@@ -225,8 +225,12 @@ struct fastrpc_map {
 	u64 len;
 	u64 raddr;
 	u32 attr;
+	/* Stays mapped until the user is released: the DSP process' own image, and what was mapped with MEM_MAP */
+	bool kept;
 	struct kref refcount;
 };
+
+#define FASTRPC_CTX_SENT	0
 
 struct fastrpc_invoke_ctx {
 	int nscalars;
@@ -238,6 +242,8 @@ struct fastrpc_invoke_ctx {
 	u32 sc;
 	/* A signal ended the wait while the DSP still works on the call */
 	bool interrupted;
+	/* FASTRPC_CTX_SENT: the DSP has the message and holds a reference until it answers, or until it is gone */
+	unsigned long flags;
 	/* The arguments of an interrupted call, ours until its thread comes back for it */
 	struct fastrpc_invoke_args *saved_args;
 	u32 *crc;
@@ -281,6 +287,14 @@ struct fastrpc_channel_ctx {
 	struct idr ctx_idr;
 	struct list_head users;
 	struct kref refcount;
+	/*
+	 * Users not freed yet: each of their buffers, maps and calls holds them, and all of that needs
+	 * the session devices
+	 */
+	atomic_t nusers;
+	wait_queue_head_t users_gone;
+	/* Set once the session devices are about to go: what is still held then cannot be given back */
+	bool devs_gone;
 	/* Flag if dsp attributes are cached */
 	bool valid_attributes;
 	u32 dsp_attributes[FASTRPC_MAX_DSP_ATTRIBUTES];
@@ -301,7 +315,6 @@ struct fastrpc_channel_ctx {
 	/* Counted for the log: static PD creations and remote heap maps in this channel's lifetime */
 	unsigned int static_creates;
 	unsigned int heap_maps;
-	struct list_head invoke_interrupted_mmaps;
 	bool secure;
 	bool unsigned_support;
 	u64 dma_mask;
@@ -359,7 +372,9 @@ static void fastrpc_free_map(struct kref *ref)
 
 	map = container_of(ref, struct fastrpc_map, refcount);
 
-	if (map->table) {
+	if (map->table && READ_ONCE(map->fl->cctx->devs_gone)) {
+		pr_warn_ratelimited("fastrpc: leaking a map of 0x%llx bytes held beyond the end of the DSP\n", map->size);
+	} else if (map->table) {
 		if (map->attr & FASTRPC_ATTR_SECUREMAP) {
 			struct qcom_scm_vmperm perm;
 			int vmid = map->fl->cctx->vmperms[0].vmid;
@@ -443,6 +458,11 @@ static int fastrpc_map_lookup(struct fastrpc_user *fl, int fd,
 
 static void __fastrpc_buf_free(struct fastrpc_channel_ctx *cctx, struct fastrpc_buf *buf)
 {
+	if (READ_ONCE(cctx->devs_gone)) {
+		pr_warn_ratelimited("fastrpc: leaking 0x%llx bytes held beyond the end of the DSP\n", buf->size);
+		kfree(buf);
+		return;
+	}
 	dma_free_coherent(buf->dev, buf->size, buf->virt,
 			  fastrpc_ipa_to_dma_addr(cctx, buf->dma_addr));
 	kfree(buf);
@@ -590,6 +610,8 @@ static void fastrpc_user_free(struct kref *ref)
 		fastrpc_heap_buf_free(fl->cctx, buf);
 	}
 
+	if (atomic_dec_and_test(&fl->cctx->nusers))
+		wake_up(&fl->cctx->users_gone);
 	fastrpc_channel_ctx_put(fl->cctx);
 	mutex_destroy(&fl->mutex);
 	kfree(fl);
@@ -1276,6 +1298,7 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
 	struct fastrpc_channel_ctx *cctx;
 	struct fastrpc_user *fl = ctx->fl;
 	struct fastrpc_msg *msg = &ctx->msg;
+	struct rpmsg_device *rpdev;
 	int ret;
 
 	cctx = fl->cctx;
@@ -1291,10 +1314,12 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
 	msg->addr = ctx->buf ? ctx->buf->dma_addr : 0;
 	msg->size = roundup(ctx->msg_sz, PAGE_SIZE);
 	fastrpc_context_get(ctx);
+	set_bit(FASTRPC_CTX_SENT, &ctx->flags);
 
-	ret = rpmsg_send(cctx->rpdev->ept, (void *)msg, sizeof(*msg));
+	rpdev = READ_ONCE(cctx->rpdev);
+	ret = rpdev ? rpmsg_send(rpdev->ept, (void *)msg, sizeof(*msg)) : -EPIPE;
 
-	if (ret)
+	if (ret && test_and_clear_bit(FASTRPC_CTX_SENT, &ctx->flags))
 		fastrpc_context_put(ctx);
 
 	return ret;
@@ -1658,6 +1683,8 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 	if (err)
 		goto err_invoke;
 
+	if (map)
+		map->kept = true;
 	kfree(args);
 
 	return 0;
@@ -1722,23 +1749,65 @@ static int fastrpc_release_current_dsp_process(struct fastrpc_user *fl)
 				       sc, &args[0]);
 }
 
+static void fastrpc_put_kept_maps(struct fastrpc_user *fl)
+{
+	struct fastrpc_map *map;
+	bool found;
+
+	do {
+		found = false;
+		spin_lock(&fl->lock);
+		list_for_each_entry(map, &fl->maps, node) {
+			if (map->kept) {
+				map->kept = false;
+				found = true;
+				break;
+			}
+		}
+		spin_unlock(&fl->lock);
+		if (found)
+			fastrpc_map_put(map);
+	} while (found);
+}
+
 static int fastrpc_device_release(struct inode *inode, struct file *file)
 {
 	struct fastrpc_user *fl = (struct fastrpc_user *)file->private_data;
 	struct fastrpc_channel_ctx *cctx = fl->cctx;
+	struct fastrpc_invoke_ctx *ctx, *n;
 	unsigned long flags;
+	LIST_HEAD(left);
+	int err;
 
-	fastrpc_release_current_dsp_process(fl);
+	err = fastrpc_release_current_dsp_process(fl);
 
 	spin_lock_irqsave(&cctx->lock, flags);
 	list_del(&fl->user);
-	/*
-	 * The DSP may still use the memory of a call that nobody came back for: it is not freed before
-	 * the DSP is gone
-	 */
-	if (!list_empty(&fl->pending))
-		list_splice_tail_init(&fl->mmaps, &cctx->invoke_interrupted_mmaps);
 	spin_unlock_irqrestore(&cctx->lock, flags);
+
+	/*
+	 * Calls that nobody comes back for: the process was killed while it waited. They hold the
+	 * user, and the user all its memory. When the DSP has ended its side of the process, nothing
+	 * runs on that memory any more and no answer will come; otherwise the reference for the answer
+	 * stays until there is one, or until the DSP is gone.
+	 */
+	spin_lock(&fl->lock);
+	list_splice_init(&fl->pending, &left);
+	spin_unlock(&fl->lock);
+	list_for_each_entry_safe(ctx, n, &left, node) {
+		list_del(&ctx->node);
+		if (!err && test_and_clear_bit(FASTRPC_CTX_SENT, &ctx->flags))
+			fastrpc_context_put(ctx);
+		fastrpc_context_put(ctx);
+	}
+
+	/*
+	 * A dma-buf of ours holds the user since its release needs it, and a map of it in the same
+	 * user holds the dma-buf: the image of the DSP process is just that, and the two would keep
+	 * each other for ever. Without the process nobody needs the maps.
+	 */
+	if (!err || !READ_ONCE(cctx->rpdev))
+		fastrpc_put_kept_maps(fl);
 
 	fastrpc_session_free(cctx, fl->sctx);
 	file->private_data = NULL;
@@ -1784,6 +1853,7 @@ static int fastrpc_device_open(struct inode *inode, struct file *filp)
 		return -EBUSY;
 	}
 
+	atomic_inc(&cctx->nusers);
 	spin_lock_irqsave(&cctx->lock, flags);
 	list_add_tail(&fl->user, &cctx->users);
 	spin_unlock_irqrestore(&cctx->lock, flags);
@@ -2217,6 +2287,7 @@ static int fastrpc_req_mem_unmap_impl(struct fastrpc_user *fl, struct fastrpc_me
 		dev_err(dev, "unmmap\tpt fd = %d, 0x%09llx error\n",  map->fd, map->raddr);
 		return err;
 	}
+	map->kept = false;
 	fastrpc_map_put(map);
 
 	return 0;
@@ -2289,6 +2360,7 @@ static int fastrpc_req_mem_map(struct fastrpc_user *fl, char __user *argp)
 
 	/* update the buffer to be able to deallocate the memory on the DSP */
 	map->raddr = rsp_msg.vaddr;
+	map->kept = true;
 
 	/* let the client know the address to use */
 	req.vaddrout = rsp_msg.vaddr;
@@ -2612,7 +2684,8 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	rdev->dma_mask = &data->dma_mask;
 	dma_set_mask_and_coherent(rdev, DMA_BIT_MASK(32));
 	INIT_LIST_HEAD(&data->users);
-	INIT_LIST_HEAD(&data->invoke_interrupted_mmaps);
+	atomic_set(&data->nusers, 0);
+	init_waitqueue_head(&data->users_gone);
 	INIT_LIST_HEAD(&data->remote_heap_maps);
 	mutex_init(&data->remote_heap_lock);
 	spin_lock_init(&data->lock);
@@ -2638,30 +2711,34 @@ err_free_data:
 	return err;
 }
 
-static void fastrpc_notify_users(struct fastrpc_user *user)
+/*
+ * The DSP is gone, no answer comes any more: everybody who waits for one is told, and the references
+ * that were held for the answers are given back. All calls, also those whose process has left
+ * meanwhile. Called with cctx->lock held.
+ */
+static void fastrpc_answer_all(struct fastrpc_channel_ctx *cctx)
 {
 	struct fastrpc_invoke_ctx *ctx;
+	int id;
 
-	spin_lock(&user->lock);
-	list_for_each_entry(ctx, &user->pending, node) {
+	idr_for_each_entry(&cctx->ctx_idr, ctx, id) {
 		ctx->retval = -EPIPE;
 		complete(&ctx->work);
+		if (test_and_clear_bit(FASTRPC_CTX_SENT, &ctx->flags))
+			schedule_work(&ctx->put_work);
 	}
-	spin_unlock(&user->lock);
 }
 
 static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 {
 	struct fastrpc_channel_ctx *cctx = dev_get_drvdata(&rpdev->dev);
 	struct fastrpc_buf *buf, *b;
-	struct fastrpc_user *user;
 	unsigned long flags;
 
 	/* No invocations past this point */
 	spin_lock_irqsave(&cctx->lock, flags);
 	cctx->rpdev = NULL;
-	list_for_each_entry(user, &cctx->users, user)
-		fastrpc_notify_users(user);
+	fastrpc_answer_all(cctx);
 	spin_unlock_irqrestore(&cctx->lock, flags);
 
 	if (cctx->fdevice)
@@ -2669,9 +2746,6 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 
 	if (cctx->secure_fdevice)
 		misc_deregister(&cctx->secure_fdevice->miscdev);
-
-	list_for_each_entry_safe(buf, b, &cctx->invoke_interrupted_mmaps, node)
-		list_del(&buf->node);
 
 	/* the DSP is gone: the static PD's heap and what was added to it can go back to HLOS */
 	list_for_each_entry_safe(buf, b, &cctx->remote_heap_maps, node) {
@@ -2687,6 +2761,15 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 
 	/* the SDSP region is assigned again at the next probe, from HLOS */
 	fastrpc_mem_reclaim(&rpdev->dev, cctx->sdsp_mem_start, cctx->sdsp_mem_size, &cctx->sdsp_mem_owners);
+
+	/*
+	 * Every call has just returned -EPIPE, and whoever used the DSP lets go of it now. Their
+	 * memory was mapped for the session devices: freed after those it ends in an oops, so they get
+	 * a moment.
+	 */
+	if (!wait_event_timeout(cctx->users_gone, !atomic_read(&cctx->nusers), 2 * HZ))
+		dev_warn(&rpdev->dev, "%d users still hold on to the DSP\n", atomic_read(&cctx->nusers));
+	WRITE_ONCE(cctx->devs_gone, true);
 
 	of_platform_depopulate(&rpdev->dev);
 
@@ -2712,6 +2795,9 @@ static int fastrpc_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
 
 	spin_lock_irqsave(&cctx->lock, flags);
 	ctx = idr_find(&cctx->ctx_idr, ctxid);
+	/* An answer to a message that was not sent, or a second one: the reference is not there to be given back */
+	if (ctx && !test_and_clear_bit(FASTRPC_CTX_SENT, &ctx->flags))
+		ctx = NULL;
 	spin_unlock_irqrestore(&cctx->lock, flags);
 
 	if (!ctx) {
