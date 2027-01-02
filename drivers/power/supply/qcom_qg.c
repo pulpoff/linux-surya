@@ -13,6 +13,7 @@
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
+#include <linux/timekeeping.h>
 
 /* BATT offsets */
 #define QG_S2_NORMAL_AVG_V_DATA0_REG	0x80 /* 2-byte 0x80-0x81 */
@@ -23,6 +24,11 @@
 /* SRAM offsets */
 #define QG_SDAM_OCV_OFFSET		0x4c /* 4-byte 0x4c-0x4f */
 #define QG_SDAM_LEARNED_CAPACITY_OFFSET	0x68 /* 2-byte 0x68-0x69 */
+
+/* Of cell, protection and connector, where the battery's node does not say */
+#define QG_DEFAULT_RESISTANCE_UOHM	170000
+/* The open-circuit voltage is averaged over about this long */
+#define QG_OCV_AVERAGE_S		16
 
 struct qcom_qg_chip {
 	struct device *dev;
@@ -35,6 +41,9 @@ struct qcom_qg_chip {
 
 	struct power_supply *batt_psy;
 	struct power_supply_battery_info *batt_info;
+
+	int ocv_uv;
+	time64_t ocv_at;
 };
 
 static int qcom_qg_get_current(struct qcom_qg_chip *chip, u8 offset, int *val)
@@ -79,29 +88,60 @@ static int qcom_qg_get_voltage(struct qcom_qg_chip *chip, u8 offset, int *val)
 }
 
 /*
- * Yes, this function simply calculates the capacity based on
- * the current voltage. This will be rewritten in the future.
+ * The voltage the battery would have with no current through it. Under load it
+ * reads lower and while charging higher, by the current times the battery's
+ * resistance: 1 A into a POCO X3's makes 170 mV, a sixth of the whole range.
+ */
+static int qcom_qg_get_ocv(struct qcom_qg_chip *chip, int *val)
+{
+	int resistance = chip->batt_info->factory_internal_resistance_uohm;
+	time64_t now = ktime_get_boottime_seconds();
+	time64_t since = now - READ_ONCE(chip->ocv_at);
+	int voltage, current_ua, ocv = READ_ONCE(chip->ocv_uv);
+	int ret;
+
+	ret = qcom_qg_get_voltage(chip, QG_LAST_ADC_V_DATA0_REG, &voltage);
+	if (ret)
+		return ret;
+	ret = qcom_qg_get_current(chip, QG_LAST_ADC_I_DATA0_REG, &current_ua);
+	if (ret)
+		return ret;
+	if (resistance <= 0)
+		resistance = QG_DEFAULT_RESISTANCE_UOHM;
+	voltage -= div_s64((s64)current_ua * resistance, 1000000);
+
+	/* one reading catches the current in mid-change: average a few */
+	if (!ocv || since >= 4 * QG_OCV_AVERAGE_S)
+		ocv = voltage;
+	else if (since > 0)
+		ocv += (voltage - ocv) * (int)min_t(time64_t, since, QG_OCV_AVERAGE_S) /
+		       QG_OCV_AVERAGE_S;
+	if (since > 0 || !READ_ONCE(chip->ocv_uv)) {
+		WRITE_ONCE(chip->ocv_uv, ocv);
+		WRITE_ONCE(chip->ocv_at, now);
+	}
+
+	*val = ocv;
+	return 0;
+}
+
+/*
+ * The capacity goes by the open-circuit voltage, in a straight line between the
+ * battery's design voltages. This will be rewritten in the future.
  */
 static int qcom_qg_get_capacity(struct qcom_qg_chip *chip, int *val)
 {
-	int ret, voltage_now;
 	int voltage_min = chip->batt_info->voltage_min_design_uv;
 	int voltage_max = chip->batt_info->voltage_max_design_uv;
+	int ret, ocv;
 
-	ret = qcom_qg_get_voltage(chip,
-				QG_S2_NORMAL_AVG_V_DATA0_REG, &voltage_now);
+	ret = qcom_qg_get_ocv(chip, &ocv);
 	if (ret) {
-		dev_err(chip->dev, "Failed to get current voltage: %d\n", ret);
+		dev_err(chip->dev, "Failed to get the open-circuit voltage: %d\n", ret);
 		return ret;
 	}
 
-	if (voltage_now <= voltage_min)
-		*val = 0;
-	else if (voltage_now >= voltage_max)
-		*val = 100;
-	else
-		*val = (((voltage_now - voltage_min) * 100) /
-						(voltage_max - voltage_min));
+	*val = clamp(mult_frac(ocv - voltage_min, 100, voltage_max - voltage_min), 0, 100);
 
 	return 0;
 }
