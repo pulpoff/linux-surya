@@ -474,53 +474,53 @@
 
 		cpu0_opp1: opp-300000000 {
 			opp-hz = /bits/ 64 <300000000>;
-			/* DDR: 4-wide, 2 channels, double data rate, L3: 16-wide, 2 channels */
-			opp-peak-kBps = <(200000 * 4 * 2 * 2) (300000 * 16 * 2)>;
+			/* DDR: clock x 4 bytes, L3: clock x 16 bytes, as on sc7180 */
+			opp-peak-kBps = <1200000 4800000>;
 		};
 
 		cpu0_opp2: opp-576000000 {
 			opp-hz = /bits/ 64 <576000000>;
-			opp-peak-kBps = <(200000 * 4 * 2 * 2) (556800 * 16 * 2)>;
+			opp-peak-kBps = <1200000 4800000>;
 		};
 
 		cpu0_opp3: opp-768000000 {
 			opp-hz = /bits/ 64 <768000000>;
-			opp-peak-kBps = <(300000 * 4 * 2 * 2) (768000 * 16 * 2)>;
+			opp-peak-kBps = <1200000 4800000>;
 		};
 
 		cpu0_opp4: opp-1017600000 {
 			opp-hz = /bits/ 64 <1017600000>;
-			opp-peak-kBps = <(300000 * 4 * 2 * 2) (940800 * 16 * 2)>;
+			opp-peak-kBps = <1804000 8908800>;
 		};
 
 		cpu0_opp5: opp-1248000000 {
 			opp-hz = /bits/ 64 <1248000000>;
-			opp-peak-kBps = <(451000 * 4 * 2 * 2) (1190400 * 16 * 2)>;
+			opp-peak-kBps = <2188000 12902400>;
 		};
 
 		cpu0_opp6: opp-1324800000 {
 			opp-hz = /bits/ 64 <1324800000>;
-			opp-peak-kBps = <(451000 * 4 * 2 * 2) (1305600 * 16 * 2)>;
+			opp-peak-kBps = <2188000 12902400>;
 		};
 
 		cpu0_opp7: opp-1497600000 {
 			opp-hz = /bits/ 64 <1497600000>;
-			opp-peak-kBps = <(547000 * 4 * 2 * 2) (1459200 * 16 * 2)>;
+			opp-peak-kBps = <3072000 15052800>;
 		};
 
 		cpu0_opp8: opp-1612800000 {
 			opp-hz = /bits/ 64 <1612800000>;
-			opp-peak-kBps = <(547000 * 4 * 2 * 2) (1459200 * 16 * 2)>;
+			opp-peak-kBps = <3072000 15052800>;
 		};
 
 		cpu0_opp9: opp-1708800000 {
 			opp-hz = /bits/ 64 <1708800000>;
-			opp-peak-kBps = <(547000 * 4 * 2 * 2) (1459200 * 16 * 2)>;
+			opp-peak-kBps = <3072000 15052800>;
 		};
 
 		cpu0_opp10: opp-1804800000 {
 			opp-hz = /bits/ 64 <1804800000>;
-			opp-peak-kBps = <(768000 * 4 * 2 * 2) (1459200 * 16 * 2)>;
+			opp-peak-kBps = <4068000 22425600>;
 		};
 	};
 
@@ -530,72 +530,72 @@
 
 		cpu6_opp1: opp-300000000 {
 			opp-hz = /bits/ 64 <300000000>;
-			opp-peak-kBps = <(200000 * 4 * 2 * 2) (300000 * 16 * 2)>;
+			opp-peak-kBps = <2188000 8908800>;
 		};
 
 		cpu6_opp2: opp-652800000 {
 			opp-hz = /bits/ 64 <652800000>;
-			opp-peak-kBps = <(200000 * 4 * 2 * 2) (652800 * 16 * 2)>;
+			opp-peak-kBps = <2188000 8908800>;
 		};
 
 		cpu6_opp3: opp-806400000 {
 			opp-hz = /bits/ 64 <806400000>;
-			opp-peak-kBps = <(200000 * 4 * 2 * 2) (768000 * 16 * 2)>;
+			opp-peak-kBps = <2188000 8908800>;
 		};
 
 		cpu6_opp4: opp-979200000 {
 			opp-hz = /bits/ 64 <979200000>;
-			opp-peak-kBps = <(200000 * 4 * 2 * 2) (940800 * 16 * 2)>;
+			opp-peak-kBps = <2188000 8908800>;
 		};
 
 		cpu6_opp5: opp-1094400000 {
 			opp-hz = /bits/ 64 <1094400000>;
-			opp-peak-kBps = <(300000 * 4 * 2 * 2) (940800 * 16 * 2)>;
+			opp-peak-kBps = <2188000 8908800>;
 		};
 
 		cpu6_opp6: opp-1209600000 {
 			opp-hz = /bits/ 64 <1209600000>;
-			opp-peak-kBps = <(300000 * 4 * 2 * 2) (1190400 * 16 * 2)>;
+			opp-peak-kBps = <4068000 12902400>;
 		};
 
 		cpu6_opp7: opp-1324800000 {
 			opp-hz = /bits/ 64 <1324800000>;
-			opp-peak-kBps = <(547000 * 4 * 2 * 2) (1305600 * 16 * 2)>;
+			opp-peak-kBps = <4068000 12902400>;
 		};
 
 		cpu6_opp8: opp-1555200000 {
 			opp-hz = /bits/ 64 <1555200000>;
-			opp-peak-kBps = <(768000 * 4 * 2 * 2) (1459200 * 16 * 2)>;
+			opp-peak-kBps = <4068000 15052800>;
 		};
 
 		cpu6_opp9: opp-1708800000 {
 			opp-hz = /bits/ 64 <1708800000>;
-			opp-peak-kBps = <(1017000 * 4 * 2 * 2) (1459200 * 16 * 2)>;
+			opp-peak-kBps = <6220000 19353600>;
 		};
 
 		cpu6_opp10: opp-1843200000 {
 			opp-hz = /bits/ 64 <1843200000>;
-			opp-peak-kBps = <(1017000 * 4 * 2 * 2) (1459200 * 16 * 2)>;
+			opp-peak-kBps = <6220000 19353600>;
 		};
 
 		cpu6_opp11: opp-1939200000 {
 			opp-hz = /bits/ 64 <1939200000>;
-			opp-peak-kBps = <(1017000 * 4 * 2 * 2) (1459200 * 16 * 2)>;
+			opp-peak-kBps = <6220000 22425600>;
 		};
 
 		cpu6_opp12: opp-2169600000 {
 			opp-hz = /bits/ 64 <2169600000>;
-			opp-peak-kBps = <(1017000 * 4 * 2 * 2) (1459200 * 16 * 2)>;
+			opp-peak-kBps = <7216000 22425600>;
 		};
 
 		cpu6_opp13: opp-2208000000 {
 			opp-hz = /bits/ 64 <2208000000>;
-			opp-peak-kBps = <(1017000 * 4 * 2 * 2) (1459200 * 16 * 2)>;
+			opp-peak-kBps = <7216000 22425600>;
 		};
 
 		cpu6_opp14: opp-2304000000 {
 			opp-hz = /bits/ 64 <2304000000>;
-			opp-peak-kBps = <(1017000 * 4 * 2 * 2) (1459200 * 16 * 2)>;
+			opp-peak-kBps = <7216000 23347200>;
 		};
 	};
 
