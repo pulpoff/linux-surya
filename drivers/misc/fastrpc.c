@@ -234,7 +234,12 @@ struct fastrpc_invoke_ctx {
 	int retval;
 	int pid;
 	int client_id;
+	u32 handle;
 	u32 sc;
+	/* A signal ended the wait while the DSP still works on the call */
+	bool interrupted;
+	/* The arguments of an interrupted call, ours until its thread comes back for it */
+	struct fastrpc_invoke_args *saved_args;
 	u32 *crc;
 	u64 ctxid;
 	u64 msg_sz;
@@ -622,6 +627,7 @@ static void fastrpc_context_free(struct kref *ref)
 	idr_remove(&cctx->ctx_idr, ctx->ctxid >> 4);
 	spin_unlock_irqrestore(&cctx->lock, flags);
 
+	kfree(ctx->saved_args);
 	kfree(ctx->maps);
 	kfree(ctx->olaps);
 	kfree(ctx);
@@ -1295,12 +1301,43 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
 
 }
 
+/*
+ * A signal (or a stop, a debugger) makes the system call start again from the beginning. The DSP knows
+ * nothing of that and still works on the first message, on this memory: a second one would run the
+ * same call twice at the same time. So the thread that comes back with the same call waits for the one
+ * that is under way.
+ */
+static struct fastrpc_invoke_ctx *fastrpc_context_resume(struct fastrpc_user *fl, u32 handle, u32 sc,
+							 struct fastrpc_invoke_args *args)
+{
+	struct fastrpc_invoke_ctx *ctx, *found = NULL;
+	struct fastrpc_invoke_args *saved = NULL;
+
+	spin_lock(&fl->lock);
+	list_for_each_entry(ctx, &fl->pending, node) {
+		if (!ctx->interrupted || ctx->pid != current->pid || ctx->handle != handle || ctx->sc != sc)
+			continue;
+		if (ctx->nscalars && memcmp(ctx->saved_args, args, ctx->nscalars * sizeof(*args)))
+			continue;
+		ctx->interrupted = false;
+		saved = ctx->saved_args;
+		ctx->saved_args = NULL;
+		ctx->args = args;
+		found = ctx;
+		break;
+	}
+	spin_unlock(&fl->lock);
+	kfree(saved);
+
+	return found;
+}
+
+/* Returns -ERESTARTSYS only for a call of user space whose wait was interrupted; @args then belong to the context */
 static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
 				   u32 handle, u32 sc,
 				   struct fastrpc_invoke_args *args)
 {
 	struct fastrpc_invoke_ctx *ctx = NULL;
-	struct fastrpc_buf *buf, *b;
 
 	int err = 0;
 
@@ -1315,9 +1352,16 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
 		return -EPERM;
 	}
 
+	if (!kernel) {
+		ctx = fastrpc_context_resume(fl, handle, sc, args);
+		if (ctx)
+			goto wait;
+	}
+
 	ctx = fastrpc_context_alloc(fl, kernel, sc, args);
 	if (IS_ERR(ctx))
 		return PTR_ERR(ctx);
+	ctx->handle = handle;
 
 	err = fastrpc_get_args(kernel, ctx);
 	if (err)
@@ -1330,11 +1374,20 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
 	if (err)
 		goto bail;
 
+wait:
 	if (kernel) {
 		if (!wait_for_completion_timeout(&ctx->work, 10 * HZ))
 			err = -ETIMEDOUT;
 	} else {
-		err = wait_for_completion_interruptible(&ctx->work);
+		/* Freezable: a suspend does not interrupt the wait */
+		err = wait_for_completion_state(&ctx->work, TASK_INTERRUPTIBLE | TASK_FREEZABLE);
+		if (err) {
+			spin_lock(&fl->lock);
+			ctx->saved_args = args;
+			ctx->interrupted = true;
+			spin_unlock(&fl->lock);
+			return -ERESTARTSYS;
+		}
 	}
 
 	if (err)
@@ -1353,21 +1406,15 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
 		goto bail;
 
 bail:
-	if (err != -ERESTARTSYS && err != -ETIMEDOUT) {
+	if (err == -ERESTARTSYS)
+		err = -EINTR;
+
+	if (err != -ETIMEDOUT) {
 		/* We are done with this compute context */
 		spin_lock(&fl->lock);
 		list_del(&ctx->node);
 		spin_unlock(&fl->lock);
 		fastrpc_context_put(ctx);
-	}
-
-	if (err == -ERESTARTSYS) {
-		spin_lock(&fl->lock);
-		list_for_each_entry_safe(buf, b, &fl->mmaps, node) {
-			list_del(&buf->node);
-			list_add_tail(&buf->node, &fl->cctx->invoke_interrupted_mmaps);
-		}
-		spin_unlock(&fl->lock);
 	}
 
 	if (err)
@@ -1685,6 +1732,12 @@ static int fastrpc_device_release(struct inode *inode, struct file *file)
 
 	spin_lock_irqsave(&cctx->lock, flags);
 	list_del(&fl->user);
+	/*
+	 * The DSP may still use the memory of a call that nobody came back for: it is not freed before
+	 * the DSP is gone
+	 */
+	if (!list_empty(&fl->pending))
+		list_splice_tail_init(&fl->mmaps, &cctx->invoke_interrupted_mmaps);
 	spin_unlock_irqrestore(&cctx->lock, flags);
 
 	fastrpc_session_free(cctx, fl->sctx);
@@ -1823,7 +1876,9 @@ static int fastrpc_invoke(struct fastrpc_user *fl, char __user *argp)
 	}
 
 	err = fastrpc_internal_invoke(fl, false, inv.handle, inv.sc, args);
-	kfree(args);
+	/* An interrupted call keeps its arguments */
+	if (err != -ERESTARTSYS)
+		kfree(args);
 
 	return err;
 }
