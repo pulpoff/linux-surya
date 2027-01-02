@@ -15,12 +15,14 @@
 #include <linux/of_address.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/rcupdate.h>
 #include <linux/sort.h>
 #include <linux/of_platform.h>
 #include <linux/rpmsg.h>
 #include <linux/rwsem.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <uapi/misc/fastrpc.h>
 #include <linux/of_reserved_mem.h>
@@ -351,6 +353,9 @@ struct fastrpc_user {
 	/* Reference count */
 	struct kref refcount;
 };
+
+/* Our own, so that fastrpc_exit() can wait for the last work in it */
+static struct workqueue_struct *fastrpc_wq;
 
 /* Extract SMMU PA from consolidated IOVA */
 static inline dma_addr_t fastrpc_ipa_to_dma_addr(struct fastrpc_channel_ctx *cctx, dma_addr_t iova)
@@ -2533,6 +2538,7 @@ out:
 }
 
 static const struct file_operations fastrpc_fops = {
+	.owner = THIS_MODULE,
 	.open = fastrpc_device_open,
 	.release = fastrpc_device_release,
 	.unlocked_ioctl = fastrpc_device_ioctl,
@@ -2830,7 +2836,7 @@ static void fastrpc_answer_all(struct fastrpc_channel_ctx *cctx)
 		ctx->retval = -EPIPE;
 		complete(&ctx->work);
 		if (test_and_clear_bit(FASTRPC_CTX_SENT, &ctx->flags))
-			schedule_work(&ctx->put_work);
+			queue_work(fastrpc_wq, &ctx->put_work);
 	}
 }
 
@@ -2911,13 +2917,17 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 
 	of_platform_depopulate(&rpdev->dev);
 
+	/* When only the driver goes, the DSP is still there and can answer until the endpoint is closed, after us */
+	dev_set_drvdata(&rpdev->dev, NULL);
+	synchronize_rcu();
+
 	fastrpc_channel_ctx_put(cctx);
 }
 
 static int fastrpc_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
 				  int len, void *priv, u32 addr)
 {
-	struct fastrpc_channel_ctx *cctx = dev_get_drvdata(&rpdev->dev);
+	struct fastrpc_channel_ctx *cctx;
 	struct fastrpc_invoke_rsp *rsp = data;
 	struct fastrpc_invoke_ctx *ctx;
 	unsigned long flags;
@@ -2926,6 +2936,9 @@ static int fastrpc_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
 	if (len < sizeof(*rsp))
 		return -EINVAL;
 
+	/* fastrpc_rpmsg_remove() waits for us before it lets go of the channel */
+	guard(rcu)();
+	cctx = dev_get_drvdata(&rpdev->dev);
 	if (!cctx)
 		return -ENODEV;
 
@@ -2951,7 +2964,7 @@ static int fastrpc_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
 	 * interrupt context so schedule it through a worker thread to
 	 * avoid a kernel BUG.
 	 */
-	schedule_work(&ctx->put_work);
+	queue_work(fastrpc_wq, &ctx->put_work);
 
 	return 0;
 }
@@ -2977,9 +2990,14 @@ static int fastrpc_init(void)
 {
 	int ret;
 
+	fastrpc_wq = alloc_workqueue("fastrpc", WQ_UNBOUND, 0);
+	if (!fastrpc_wq)
+		return -ENOMEM;
+
 	ret = platform_driver_register(&fastrpc_cb_driver);
 	if (ret < 0) {
 		pr_err("fastrpc: failed to register cb driver\n");
+		destroy_workqueue(fastrpc_wq);
 		return ret;
 	}
 
@@ -2987,6 +3005,7 @@ static int fastrpc_init(void)
 	if (ret < 0) {
 		pr_err("fastrpc: failed to register rpmsg driver\n");
 		platform_driver_unregister(&fastrpc_cb_driver);
+		destroy_workqueue(fastrpc_wq);
 		return ret;
 	}
 
@@ -2998,6 +3017,7 @@ static void fastrpc_exit(void)
 {
 	platform_driver_unregister(&fastrpc_cb_driver);
 	unregister_rpmsg_driver(&fastrpc_driver);
+	destroy_workqueue(fastrpc_wq);
 }
 module_exit(fastrpc_exit);
 
