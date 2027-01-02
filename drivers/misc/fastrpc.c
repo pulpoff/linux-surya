@@ -18,6 +18,7 @@
 #include <linux/rcupdate.h>
 #include <linux/sort.h>
 #include <linux/of_platform.h>
+#include <linux/overflow.h>
 #include <linux/rpmsg.h>
 #include <linux/rwsem.h>
 #include <linux/scatterlist.h>
@@ -730,20 +731,34 @@ static int olaps_cmp(const void *a, const void *b)
 	return st == 0 ? ed : st;
 }
 
-static void fastrpc_get_buff_overlaps(struct fastrpc_invoke_ctx *ctx)
+/* Goes through the payload buffer; a buffer with an fd is mapped where it is */
+static bool fastrpc_arg_is_copied(const struct fastrpc_invoke_args *arg)
+{
+	return arg->fd == 0 || arg->fd == -1;
+}
+
+static int fastrpc_get_buff_overlaps(struct fastrpc_invoke_ctx *ctx)
 {
 	u64 max_end = 0;
 	int i;
 
 	for (i = 0; i < ctx->nbufs; ++i) {
 		ctx->olaps[i].start = ctx->args[i].ptr;
-		ctx->olaps[i].end = ctx->olaps[i].start + ctx->args[i].length;
+		if (check_add_overflow(ctx->args[i].ptr, ctx->args[i].length, &ctx->olaps[i].end))
+			return -EINVAL;
+		/* All of them together must not wrap either, and each part is counted in an int */
+		if (fastrpc_arg_is_copied(&ctx->args[i]) && ctx->args[i].length > INT_MAX)
+			return -EINVAL;
 		ctx->olaps[i].raix = i;
 	}
 
 	sort(ctx->olaps, ctx->nbufs, sizeof(*ctx->olaps), olaps_cmp, NULL);
 
 	for (i = 0; i < ctx->nbufs; ++i) {
+		/* Takes no room in the payload, so nothing can lie inside it there */
+		if (!fastrpc_arg_is_copied(&ctx->args[ctx->olaps[i].raix]))
+			continue;
+
 		/* Falling inside previous range */
 		if (ctx->olaps[i].start < max_end) {
 			ctx->olaps[i].mstart = max_end;
@@ -764,6 +779,8 @@ static void fastrpc_get_buff_overlaps(struct fastrpc_invoke_ctx *ctx)
 			max_end = ctx->olaps[i].end;
 		}
 	}
+
+	return 0;
 }
 
 static struct fastrpc_invoke_ctx *fastrpc_context_alloc(
@@ -798,7 +815,13 @@ static struct fastrpc_invoke_ctx *fastrpc_context_alloc(
 			return ERR_PTR(-ENOMEM);
 		}
 		ctx->args = args;
-		fastrpc_get_buff_overlaps(ctx);
+		ret = fastrpc_get_buff_overlaps(ctx);
+		if (ret) {
+			kfree(ctx->olaps);
+			kfree(ctx->maps);
+			kfree(ctx);
+			return ERR_PTR(ret);
+		}
 	}
 
 	/* Released in fastrpc_context_put() */
@@ -1160,7 +1183,7 @@ static u64 fastrpc_get_payload_size(struct fastrpc_invoke_ctx *ctx, int metalen)
 	for (oix = 0; oix < ctx->nbufs; oix++) {
 		int i = ctx->olaps[oix].raix;
 
-		if (ctx->args[i].fd == 0 || ctx->args[i].fd == -1) {
+		if (fastrpc_arg_is_copied(&ctx->args[i])) {
 
 			if (ctx->olaps[oix].offset == 0)
 				size = ALIGN(size, FASTRPC_ALIGN);
