@@ -1721,6 +1721,13 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 		goto err;
 	}
 
+	/* One process for a file: the memory of a second one would take the place of the first one's, still in use */
+	mutex_lock(&fl->mutex);
+	if (fl->init_mem) {
+		err = -EBUSY;
+		goto err_unlock;
+	}
+
 	inbuf.client_id = fl->client_id;
 	inbuf.namelen = strlen(current->comm) + 1;
 	inbuf.filelen = init.filelen;
@@ -1732,7 +1739,7 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 	if (init.filelen && init.filefd) {
 		err = fastrpc_map_create(fl, init.filefd, init.filelen, 0, &map);
 		if (err)
-			goto err;
+			goto err_unlock;
 	}
 
 	memlen = ALIGN(max(INIT_FILELEN_MAX, (int)init.filelen * 4),
@@ -1781,6 +1788,7 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 
 	if (map)
 		map->kept = true;
+	mutex_unlock(&fl->mutex);
 	kfree(args);
 
 	return 0;
@@ -1790,6 +1798,8 @@ err_invoke:
 	fastrpc_buf_free(imem);
 err_alloc:
 	fastrpc_map_put(map);
+err_unlock:
+	mutex_unlock(&fl->mutex);
 err:
 	kfree(args);
 
