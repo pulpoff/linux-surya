@@ -295,10 +295,12 @@ struct fastrpc_channel_ctx {
 	atomic_t nusers;
 	wait_queue_head_t users_gone;
 	/*
-	 * Whoever uses the session devices is a reader: requests, maps, frees. Their end waits for those who were
-	 * inside: once @rpdev is NULL no request begins any more, and with @devs_gone nothing is given back either.
+	 * Whoever uses @rpdev or the session devices is a reader: open, requests, maps, frees. Their end waits for those
+	 * who were inside: once @dead is set no request begins any more, and with @devs_gone nothing is given back either.
 	 */
 	struct srcu_struct inside;
+	/* The DSP is gone: no call gets an answer any more. Set under @lock */
+	bool dead;
 	/* Set just before the session devices go: what is still held then is leaked */
 	bool devs_gone;
 	/* Flag if dsp attributes are cached */
@@ -793,8 +795,9 @@ static struct fastrpc_invoke_ctx *fastrpc_context_alloc(
 	spin_unlock(&user->lock);
 
 	spin_lock_irqsave(&cctx->lock, flags);
-	ret = idr_alloc_cyclic(&cctx->ctx_idr, ctx, 1,
-			       FASTRPC_CTX_MAX, GFP_ATOMIC);
+	/* Either we see @dead here, or fastrpc_answer_all() finds us and wakes us */
+	ret = cctx->dead ? -EPIPE : idr_alloc_cyclic(&cctx->ctx_idr, ctx, 1,
+						     FASTRPC_CTX_MAX, GFP_ATOMIC);
 	if (ret < 0) {
 		spin_unlock_irqrestore(&cctx->lock, flags);
 		goto err_idr;
@@ -863,7 +866,7 @@ static int fastrpc_dma_buf_attach(struct dma_buf *dmabuf,
 		return -ENOMEM;
 
 	idx = srcu_read_lock(&cctx->inside);
-	if (READ_ONCE(cctx->rpdev))
+	if (!READ_ONCE(cctx->dead))
 		ret = dma_get_sgtable(buffer->dev, &a->sgt, buffer->virt,
 				      fastrpc_ipa_to_dma_addr(cctx, buffer->dma_addr),
 				      buffer->size);
@@ -918,7 +921,7 @@ static int fastrpc_mmap(struct dma_buf *dmabuf,
 	dma_resv_assert_held(dmabuf->resv);
 
 	idx = srcu_read_lock(&cctx->inside);
-	if (READ_ONCE(cctx->rpdev))
+	if (!READ_ONCE(cctx->dead))
 		ret = dma_mmap_coherent(buf->dev, vma, buf->virt,
 					fastrpc_ipa_to_dma_addr(cctx, buf->dma_addr), size);
 	srcu_read_unlock(&cctx->inside, idx);
@@ -1323,7 +1326,6 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
 	struct fastrpc_channel_ctx *cctx;
 	struct fastrpc_user *fl = ctx->fl;
 	struct fastrpc_msg *msg = &ctx->msg;
-	struct rpmsg_device *rpdev;
 	int ret;
 
 	cctx = fl->cctx;
@@ -1340,13 +1342,12 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
 	msg->size = roundup(ctx->msg_sz, PAGE_SIZE);
 	fastrpc_context_get(ctx);
 	set_bit(FASTRPC_CTX_SENT, &ctx->flags);
-	/* Either fastrpc_answer_all() sees the bit, or we see that there is nobody to send it to */
+	/* Either fastrpc_answer_all() sees the bit, or we see below that no answer will come */
 	smp_mb__after_atomic();
 
-	rpdev = READ_ONCE(cctx->rpdev);
-	ret = rpdev ? rpmsg_send(rpdev->ept, (void *)msg, sizeof(*msg)) : -EPIPE;
+	ret = rpmsg_send(cctx->rpdev->ept, (void *)msg, sizeof(*msg));
 
-	if (ret && test_and_clear_bit(FASTRPC_CTX_SENT, &ctx->flags))
+	if ((ret || READ_ONCE(cctx->dead)) && test_and_clear_bit(FASTRPC_CTX_SENT, &ctx->flags))
 		fastrpc_context_put(ctx);
 
 	return ret;
@@ -1396,7 +1397,7 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
 	if (!fl->sctx)
 		return -EINVAL;
 
-	if (!fl->cctx->rpdev)
+	if (READ_ONCE(fl->cctx->dead))
 		return -EPIPE;
 
 	if (handle == FASTRPC_INIT_HANDLE && !kernel) {
@@ -1835,7 +1836,7 @@ static int fastrpc_device_release(struct inode *inode, struct file *file)
 	 * user holds the dma-buf: the image of the DSP process is just that, and the two would keep
 	 * each other for ever. Without the process nobody needs the maps.
 	 */
-	if (!err || !READ_ONCE(cctx->rpdev))
+	if (!err || READ_ONCE(cctx->dead))
 		fastrpc_put_kept_maps(fl);
 
 	fastrpc_session_free(cctx, fl->sctx);
@@ -1852,6 +1853,7 @@ static int fastrpc_device_open(struct inode *inode, struct file *filp)
 	struct fastrpc_device *fdevice;
 	struct fastrpc_user *fl = NULL;
 	unsigned long flags;
+	int idx;
 
 	fdevice = miscdev_to_fdevice(filp->private_data);
 	cctx = fdevice->cctx;
@@ -1873,9 +1875,12 @@ static int fastrpc_device_open(struct inode *inode, struct file *filp)
 	fl->cctx = cctx;
 	fl->is_secure_dev = fdevice->secure;
 
-	fl->sctx = fastrpc_session_alloc(fl);
+	idx = srcu_read_lock(&cctx->inside);
+	fl->sctx = READ_ONCE(cctx->dead) ? NULL : fastrpc_session_alloc(fl);
 	if (!fl->sctx) {
-		dev_err(&cctx->rpdev->dev, "No session available\n");
+		if (!READ_ONCE(cctx->dead))
+			dev_err(&cctx->rpdev->dev, "No session available\n");
+		srcu_read_unlock(&cctx->inside, idx);
 		mutex_destroy(&fl->mutex);
 		kfree(fl);
 		fastrpc_channel_ctx_put(cctx);
@@ -1887,6 +1892,7 @@ static int fastrpc_device_open(struct inode *inode, struct file *filp)
 	list_add_tail(&fl->user, &cctx->users);
 	spin_unlock_irqrestore(&cctx->lock, flags);
 	kref_init(&fl->refcount);
+	srcu_read_unlock(&cctx->inside, idx);
 
 	return 0;
 }
@@ -2420,7 +2426,7 @@ static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
 
 	idx = srcu_read_lock(&cctx->inside);
 	/* The DSP this file was opened for is gone */
-	if (!READ_ONCE(cctx->rpdev)) {
+	if (READ_ONCE(cctx->dead)) {
 		err = -EPIPE;
 		goto out;
 	}
@@ -2701,33 +2707,6 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	data->secure = secure_dsp;
 	data->soc_data = soc_data;
 
-	switch (domain_id) {
-	case ADSP_DOMAIN_ID:
-	case MDSP_DOMAIN_ID:
-	case SDSP_DOMAIN_ID:
-		/* Unsigned PD offloading is only supported on CDSP and GDSP */
-		data->unsigned_support = false;
-		err = fastrpc_device_register(rdev, data, secure_dsp, domain);
-		if (err)
-			goto err_free_data;
-		break;
-	case CDSP_DOMAIN_ID:
-	case GDSP_DOMAIN_ID:
-		data->unsigned_support = true;
-		/* Create both device nodes so that we can allow both Signed and Unsigned PD */
-		err = fastrpc_device_register(rdev, data, true, domain);
-		if (err)
-			goto err_free_data;
-
-		err = fastrpc_device_register(rdev, data, false, domain);
-		if (err)
-			goto err_deregister_fdev;
-		break;
-	default:
-		err = -EINVAL;
-		goto err_free_data;
-	}
-
 	kref_init(&data->refcount);
 
 	rdev->dma_mask = &data->dma_mask;
@@ -2743,7 +2722,35 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 
 	err = of_platform_populate(rdev->of_node, NULL, NULL, rdev);
 	if (err)
-		goto err_deregister_fdev;
+		goto err_depopulate;
+
+	/* Last: a file may be opened as soon as the nodes are there, and it needs all of the above */
+	switch (domain_id) {
+	case ADSP_DOMAIN_ID:
+	case MDSP_DOMAIN_ID:
+	case SDSP_DOMAIN_ID:
+		/* Unsigned PD offloading is only supported on CDSP and GDSP */
+		data->unsigned_support = false;
+		err = fastrpc_device_register(rdev, data, secure_dsp, domain);
+		if (err)
+			goto err_depopulate;
+		break;
+	case CDSP_DOMAIN_ID:
+	case GDSP_DOMAIN_ID:
+		data->unsigned_support = true;
+		/* Create both device nodes so that we can allow both Signed and Unsigned PD */
+		err = fastrpc_device_register(rdev, data, true, domain);
+		if (err)
+			goto err_depopulate;
+
+		err = fastrpc_device_register(rdev, data, false, domain);
+		if (err)
+			goto err_deregister_fdev;
+		break;
+	default:
+		err = -EINVAL;
+		goto err_depopulate;
+	}
 
 	return 0;
 
@@ -2752,6 +2759,9 @@ err_deregister_fdev:
 		misc_deregister(&data->fdevice->miscdev);
 	if (data->secure_fdevice)
 		misc_deregister(&data->secure_fdevice->miscdev);
+
+err_depopulate:
+	of_platform_depopulate(rdev);
 
 err_free_data:
 	cleanup_srcu_struct(&data->inside);
@@ -2785,7 +2795,7 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 
 	/* No invocations past this point */
 	spin_lock_irqsave(&cctx->lock, flags);
-	WRITE_ONCE(cctx->rpdev, NULL);
+	WRITE_ONCE(cctx->dead, true);
 	/* Pairs with the barrier in fastrpc_invoke_send() */
 	smp_mb();
 	fastrpc_answer_all(cctx);
@@ -2799,6 +2809,7 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 
 	/* Every call returns -EPIPE now, and with the last of these requests nobody touches our lists any more */
 	synchronize_srcu(&cctx->inside);
+	cctx->rpdev = NULL;
 
 	/*
 	 * Whoever used the DSP lets go of it now. Their memory is mapped for the session devices, freed after those it
